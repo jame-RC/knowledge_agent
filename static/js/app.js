@@ -1,0 +1,1584 @@
+/**
+ * 知识库 Agent - 前端应用
+ * 采用模块化设计，确保代码可维护性和可扩展性
+ */
+
+// ========================================
+// 全局配置和状态
+// ========================================
+const CONFIG = {
+    API_BASE: '',
+    DEFAULT_PAGE: 'dashboard',
+    DEBOUNCE_DELAY: 300
+};
+
+const state = {
+    currentPage: CONFIG.DEFAULT_PAGE,
+    categories: [],
+    isLoading: false,
+    chatHistory: [],
+    currentSessionId: null,
+    sessions: []
+};
+
+// ========================================
+// 工具函数
+// ========================================
+
+/**
+ * API 请求封装
+ */
+async function api(method, path, body = null) {
+    const options = {
+        method,
+        headers: {}
+    };
+
+    if (body instanceof FormData) {
+        options.body = body;
+    } else if (body) {
+        options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+        options.body = new URLSearchParams(body);
+    }
+
+    try {
+        const response = await fetch(CONFIG.API_BASE + path, options);
+        const data = await response.json();
+        return data;
+    } catch (error) {
+        console.error('API Error:', error);
+        throw error;
+    }
+}
+
+/**
+ * HTML 转义
+ */
+function escapeHtml(str) {
+    if (!str) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+/**
+ * 防抖函数
+ */
+function debounce(fn, delay) {
+    let timeout;
+    return function (...args) {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => fn.apply(this, args), delay);
+    };
+}
+
+// ========================================
+// UI 组件
+// ========================================
+
+/**
+ * Toast 通知系统
+ */
+const Toast = {
+    container: document.getElementById('toastContainer'),
+
+    show(message, type = 'info', title = '') {
+        const icons = {
+            success: '✅',
+            error: '❌',
+            warning: '⚠️',
+            info: 'ℹ️'
+        };
+
+        const toast = document.createElement('div');
+        toast.className = `toast ${type}`;
+        toast.innerHTML = `
+            <span class="toast-icon">${icons[type]}</span>
+            <div class="toast-content">
+                ${title ? `<div class="toast-title">${escapeHtml(title)}</div>` : ''}
+                <div class="toast-message">${escapeHtml(message)}</div>
+            </div>
+            <button class="toast-close" onclick="this.parentElement.remove()">×</button>
+        `;
+
+        this.container.appendChild(toast);
+
+        // 自动移除
+        setTimeout(() => {
+            toast.style.opacity = '0';
+            toast.style.transform = 'translateX(100%)';
+            setTimeout(() => toast.remove(), 300);
+        }, 4000);
+    }
+};
+
+/**
+ * 加载状态管理
+ */
+const Loading = {
+    overlay: document.getElementById('loadingOverlay'),
+
+    show() {
+        this.overlay.classList.add('active');
+        state.isLoading = true;
+    },
+
+    hide() {
+        this.overlay.classList.remove('active');
+        state.isLoading = false;
+    }
+};
+
+/**
+ * 确认对话框
+ */
+const ConfirmDialog = {
+    overlay: document.getElementById('confirmModal'),
+    titleEl: document.getElementById('confirmTitle'),
+    messageEl: document.getElementById('confirmMessage'),
+    okBtn: document.getElementById('confirmOk'),
+    cancelBtn: document.getElementById('confirmCancel'),
+    resolve: null,
+
+    init() {
+        this.okBtn.addEventListener('click', () => {
+            this.overlay.classList.remove('active');
+            if (this.resolve) this.resolve(true);
+        });
+
+        this.cancelBtn.addEventListener('click', () => {
+            this.overlay.classList.remove('active');
+            if (this.resolve) this.resolve(false);
+        });
+
+        this.overlay.addEventListener('click', (e) => {
+            if (e.target === this.overlay) {
+                this.overlay.classList.remove('active');
+                if (this.resolve) this.resolve(false);
+            }
+        });
+    },
+
+    show(title, message) {
+        this.titleEl.textContent = title;
+        this.messageEl.textContent = message;
+        this.overlay.classList.add('active');
+
+        return new Promise((resolve) => {
+            this.resolve = resolve;
+        });
+    }
+};
+
+// ========================================
+// 页面渲染函数
+// ========================================
+
+const Pages = {
+    /**
+     * 仪表盘
+     */
+    async dashboard() {
+        try {
+            const [statsRes, recentRes] = await Promise.all([
+                api('GET', '/api/stats'),
+                api('GET', '/api/recent')
+            ]);
+
+            if (statsRes.status !== 'ok') {
+                return `<div class="result-box error">加载统计数据失败</div>`;
+            }
+
+            const stats = statsRes.data;
+            const recent = recentRes.data || {};
+
+            // 分类标签
+            const categoryTags = Object.entries(stats.category_counts || {})
+                .filter(([_, count]) => count > 0)
+                .map(([cat, count]) =>
+                    `<span class="tag tag-primary">📁 ${escapeHtml(cat)}: ${count}</span>`
+                ).join('');
+
+            // 最近知识
+            const knowledgeList = (recent.knowledge || []).map(item => `
+                <div class="item-card" onclick="navigateTo('knowledge')">
+                    <div class="item-title">${escapeHtml(item.title)}</div>
+                    <div class="item-meta">📂 ${escapeHtml(item.category)}</div>
+                </div>
+            `).join('') || `
+                <div class="empty-state">
+                    <div class="empty-state-icon">📭</div>
+                    <div class="empty-state-title">暂无知识</div>
+                </div>
+            `;
+
+            // 最近记录
+            const recordsList = (recent.records || []).map(item => `
+                <div class="item-card">
+                    <div class="item-title">${escapeHtml(item.question?.slice(0, 80) || '')}</div>
+                    <div class="item-meta">🕐 ${(item.created_at || '').slice(0, 10)} · 📂 ${escapeHtml(item.category || '')}</div>
+                </div>
+            `).join('') || `
+                <div class="empty-state">
+                    <div class="empty-state-icon">📊</div>
+                    <div class="empty-state-title">暂无记录</div>
+                </div>
+            `;
+
+            return `
+                <div class="page-header">
+                    <h2>📊 仪表盘</h2>
+                    <p>系统概览与快捷操作</p>
+                </div>
+
+                <!-- 统计卡片 -->
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div class="stat-value">${stats.knowledge_total || 0}</div>
+                        <div class="stat-label">知识条目</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value">${stats.categories || 0}</div>
+                        <div class="stat-label">分类</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value">${stats.records_total || 0}</div>
+                        <div class="stat-label">问答记录</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-value">${stats.daily_new || 0}</div>
+                        <div class="stat-label">今日新增</div>
+                    </div>
+                </div>
+
+                <!-- 分类标签 -->
+                <div style="margin-bottom: 20px;">${categoryTags}</div>
+
+                <!-- 快捷操作 -->
+                <div class="quick-actions">
+                    <div class="quick-action" onclick="navigateTo('import')">
+                        <span class="quick-action-icon">📥</span>
+                        <span class="quick-action-label">导入知识</span>
+                    </div>
+                    <div class="quick-action" onclick="navigateTo('knowledge')">
+                        <span class="quick-action-icon">📚</span>
+                        <span class="quick-action-label">浏览知识库</span>
+                    </div>
+                    <div class="quick-action" onclick="navigateTo('interview')">
+                        <span class="quick-action-icon">🎯</span>
+                        <span class="quick-action-label">模拟面试</span>
+                    </div>
+                    <div class="quick-action" onclick="navigateTo('chat')">
+                        <span class="quick-action-icon">💬</span>
+                        <span class="quick-action-label">智能问答</span>
+                    </div>
+                </div>
+
+                <!-- 两列布局 -->
+                <div class="two-column">
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>📄 最近知识</h3>
+                        </div>
+                        <div class="card-body">
+                            <div class="item-list">${knowledgeList}</div>
+                        </div>
+                    </div>
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>📊 最近记录</h3>
+                        </div>
+                        <div class="card-body">
+                            <div class="item-list">${recordsList}</div>
+                        </div>
+                    </div>
+                </div>
+            `;
+        } catch (error) {
+            return `<div class="result-box error">加载失败: ${escapeHtml(error.message)}</div>`;
+        }
+    },
+
+    /**
+     * 导入知识
+     */
+    async import() {
+        // 获取分类列表
+        const catsRes = await api('GET', '/api/categories');
+        const categories = catsRes.data || {}; // now dict: {main_cat: [sub_cats]}
+
+        setTimeout(() => {
+            this.initImportPage();
+        }, 0);
+
+        return `
+            <div class="page-header">
+                <h2>📥 导入知识</h2>
+                <p>支持文件上传、文本粘贴和网页链接导入</p>
+            </div>
+
+            <div class="card">
+                <div class="card-body">
+                    <div class="tabs">
+                        <button class="tab active" data-tab="file">📄 文件上传</button>
+                        <button class="tab" data-tab="text">✏️ 粘贴文本</button>
+                        <button class="tab" data-tab="url">🌐 网页链接</button>
+                    </div>
+
+                    <!-- 文件上传 -->
+                    <div class="tab-content active" id="tab-file">
+                        <div class="upload-zone" id="uploadZone">
+                            <div class="upload-zone-icon">📁</div>
+                            <div class="upload-zone-text"><strong>点击上传</strong> 或拖拽文件到此处</div>
+                            <div class="upload-zone-hint">支持 PDF · Word · Excel · PPT · TXT · MD · 图片 · 音频</div>
+                        </div>
+                        <input type="file" id="fileInput" class="upload-input" multiple
+                            accept=".pdf,.docx,.doc,.xlsx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg,.gif,.bmp,.webp,.mp3,.wav,.m4a">
+                        <div id="fileList"></div>
+                        <div id="fileResult"></div>
+                    </div>
+
+                    <!-- 文本导入 -->
+                    <div class="tab-content" id="tab-text">
+                        <div class="form-group">
+                            <label>内容</label>
+                            <textarea id="textContent" rows="8" placeholder="粘贴或输入文本内容..."></textarea>
+                        </div>
+                        <div class="form-row">
+                            <div>
+                                <label>标题（可选）</label>
+                                <input type="text" id="textTitle" placeholder="为这段内容起个标题">
+                            </div>
+                            <div style="flex: 0 0 auto;">
+                                <button class="btn btn-primary btn-lg" id="importTextBtn">
+                                    📥 导入文本
+                                </button>
+                            </div>
+                        </div>
+                        <div id="textResult"></div>
+                    </div>
+
+                    <!-- URL 导入 -->
+                    <div class="tab-content" id="tab-url">
+                        <div class="form-row">
+                            <div>
+                                <label>网址</label>
+                                <input type="url" id="urlInput" placeholder="https://example.com">
+                            </div>
+                            <div style="flex: 0 0 auto;">
+                                <button class="btn btn-primary btn-lg" id="importUrlBtn">
+                                    🌐 导入网页
+                                </button>
+                            </div>
+                        </div>
+                        <div style="margin: 8px 0;">
+                            <label style="font-weight: normal; cursor: pointer;">
+                                <input type="checkbox" id="depthCheck" style="width: auto; margin-right: 6px;">
+                                深度抓取（SPA 站点全部章节）
+                            </label>
+                        </div>
+                        <div id="urlResult"></div>
+                    </div>
+                </div>
+            </div>
+        `;
+    },
+
+    initImportPage() {
+        // Tab 切换
+        document.querySelectorAll('.tab').forEach(tab => {
+            tab.addEventListener('click', () => {
+                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+                document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+                tab.classList.add('active');
+                document.getElementById(`tab-${tab.dataset.tab}`).classList.add('active');
+            });
+        });
+
+        // 文件上传
+        const uploadZone = document.getElementById('uploadZone');
+        const fileInput = document.getElementById('fileInput');
+
+        uploadZone.addEventListener('click', () => fileInput.click());
+
+        uploadZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            uploadZone.classList.add('dragover');
+        });
+
+        uploadZone.addEventListener('dragleave', () => {
+            uploadZone.classList.remove('dragover');
+        });
+
+        uploadZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            uploadZone.classList.remove('dragover');
+            if (e.dataTransfer.files.length) {
+                this.handleFiles(e.dataTransfer.files);
+            }
+        });
+
+        fileInput.addEventListener('change', () => {
+            if (fileInput.files.length) {
+                this.handleFiles(fileInput.files);
+            }
+        });
+
+        // 文本导入
+        document.getElementById('importTextBtn').addEventListener('click', async () => {
+            const content = document.getElementById('textContent').value.trim();
+            const title = document.getElementById('textTitle').value.trim();
+            const resultDiv = document.getElementById('textResult');
+
+            if (!content) {
+                resultDiv.innerHTML = '<div class="result-box error">请输入内容</div>';
+                return;
+            }
+
+            resultDiv.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span> 正在导入...</div>';
+
+            try {
+                const res = await api('POST', '/api/knowledge/import-text', { text: content, title });
+                resultDiv.innerHTML = `<div class="result-box ${res.status === 'ok' ? 'success' : 'error'}">${escapeHtml(res.data?.result || res.msg)}</div>`;
+                if (res.status === 'ok') {
+                    document.getElementById('textContent').value = '';
+                    document.getElementById('textTitle').value = '';
+                }
+            } catch (error) {
+                resultDiv.innerHTML = `<div class="result-box error">导入失败: ${escapeHtml(error.message)}</div>`;
+            }
+        });
+
+        // URL 导入
+        document.getElementById('importUrlBtn').addEventListener('click', async () => {
+            const url = document.getElementById('urlInput').value.trim();
+            const resultDiv = document.getElementById('urlResult');
+            const depth = document.getElementById('depthCheck').checked ? 'full' : 'single';
+
+            if (!url) {
+                resultDiv.innerHTML = '<div class="result-box error">请输入网址</div>';
+                return;
+            }
+
+            const loadingMsg = depth === 'full'
+                ? '<span class="spinner-sm"></span> 正在深度抓取全部章节（可能需要几分钟）...'
+                : '<span class="spinner-sm"></span> 正在获取网页内容...';
+            resultDiv.innerHTML = `<div class="result-box info">${loadingMsg}</div>`;
+
+            try {
+                const res = await api('POST', '/api/knowledge/import-url', { url, depth });
+                resultDiv.innerHTML = `<div class="result-box ${res.status === 'ok' ? 'success' : 'error'}">${escapeHtml(res.data?.result || res.msg)}</div>`;
+                if (res.status === 'ok') {
+                    document.getElementById('urlInput').value = '';
+                    document.getElementById('depthCheck').checked = false;
+                }
+            } catch (error) {
+                resultDiv.innerHTML = `<div class="result-box error">导入失败: ${escapeHtml(error.message)}</div>`;
+            }
+        });
+    },
+
+    async handleFiles(files) {
+        const fileList = document.getElementById('fileList');
+        const resultDiv = document.getElementById('fileResult');
+
+        fileList.innerHTML = `<div class="result-box info">已选择 ${files.length} 个文件</div>`;
+        resultDiv.innerHTML = '';
+
+        for (const file of files) {
+            const formData = new FormData();
+            formData.append('file', file);
+
+            try {
+                const res = await api('POST', '/api/knowledge/import-file', formData);
+                resultDiv.innerHTML += `<div class="result-box ${res.status === 'ok' ? 'success' : 'error'}" style="margin-top: 8px;">
+                    <strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(res.data?.result || res.msg)}
+                </div>`;
+            } catch (error) {
+                resultDiv.innerHTML += `<div class="result-box error" style="margin-top: 8px;">
+                    <strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(error.message)}
+                </div>`;
+            }
+        }
+
+        fileList.innerHTML = '';
+    },
+
+    /**
+     * 知识库
+     */
+    async knowledge() {
+        const [catsRes, itemsRes] = await Promise.all([
+            api('GET', '/api/categories'),
+            api('GET', '/api/knowledge')
+        ]);
+
+        const categories = catsRes.data || {}; // now dict: {main_cat: [sub_cats]}
+        const items = itemsRes.data || [];
+
+        setTimeout(() => {
+            this.initKnowledgePage(categories);
+        }, 0);
+
+        return `
+            <div class="page-header">
+                <h2>📚 知识库</h2>
+                <p>浏览、搜索和管理知识条目</p>
+            </div>
+
+            <div class="card">
+                <div class="card-body">
+                    <div class="form-row">
+                        <div style="flex: 0 0 200px;">
+                            <label>主类</label>
+                            <select id="knowledgeCategory">
+                                <option value="">全部主类</option>
+                                ${Object.keys(categories).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div style="flex: 0 0 180px;">
+                            <label>子类</label>
+                            <select id="knowledgeSubCategory">
+                                <option value="">全部子类</option>
+                            </select>
+                        </div>
+                        <div style="flex: 2;">
+                            <label>搜索</label>
+                            <input type="text" id="knowledgeSearch" placeholder="🔍 搜索知识标题或内容...">
+                        </div>
+                        <div style="flex: 0 0 auto;">
+                            <label>&nbsp;</label>
+                            <button class="btn btn-primary" id="knowledgeSearchBtn">搜索</button>
+                        </div>
+                    </div>
+
+                    <div id="knowledgeList">
+                        ${this.renderKnowledgeList(items)}
+                    </div>
+                </div>
+            </div>
+        `;
+    },
+
+    initKnowledgePage(categories) {
+        const self = this;
+        // 暴露给 inline onclick 的全局方法
+        window._kbShowDetail = (id) => self.showDetail(id);
+        window._kbDelete = (id) => self.deleteItem(id);
+        window._kbRename = (id, title) => self.startRename(id, title);
+        window._kbDoRename = (id, title) => self.doRename(id, title);
+
+        const categorySelect = document.getElementById('knowledgeCategory');
+        const subCategorySelect = document.getElementById('knowledgeSubCategory');
+        const searchInput = document.getElementById('knowledgeSearch');
+        const searchBtn = document.getElementById('knowledgeSearchBtn');
+        const listDiv = document.getElementById('knowledgeList');
+
+        // 联动：主类变化时更新子类选项
+        categorySelect.addEventListener('change', () => {
+            const mainCat = categorySelect.value;
+            subCategorySelect.innerHTML = '<option value="">全部子类</option>';
+            if (mainCat && categories[mainCat]) {
+                categories[mainCat].forEach(sub => {
+                    subCategorySelect.innerHTML += `<option value="${escapeHtml(sub)}">${escapeHtml(sub)}</option>`;
+                });
+            }
+            doSearch();
+        });
+        subCategorySelect.addEventListener('change', doSearch);
+
+        const doSearch = async () => {
+            const category = categorySelect.value;
+            const subCategory = subCategorySelect.value;
+            const search = searchInput.value.trim();
+
+            let url = '/api/knowledge';
+            const params = [];
+            if (category) params.push(`category=${encodeURIComponent(category)}`);
+            if (subCategory) params.push(`sub_category=${encodeURIComponent(subCategory)}`);
+            if (search) params.push(`search=${encodeURIComponent(search)}`);
+            if (params.length) url += '?' + params.join('&');
+
+            try {
+                const res = await api('GET', url);
+                listDiv.innerHTML = self.renderKnowledgeList(res.data || []);
+            } catch (error) {
+                listDiv.innerHTML = `<div class="result-box error">搜索失败: ${escapeHtml(error.message)}</div>`;
+            }
+        };
+
+        searchBtn.addEventListener('click', doSearch);
+        searchInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') doSearch();
+        });
+    },
+
+    // ── 详情模态框 ──
+
+    async showDetail(docId) {
+        const res = await api('GET', `/api/knowledge/${docId}`);
+        const doc = res.data;
+        if (!doc) return;
+
+        const overlay = document.createElement('div');
+        overlay.className = 'modal-overlay active';
+        overlay.innerHTML = `
+            <div class="modal" style="max-width: 800px; max-height: 85vh; overflow-y: auto; width: 95%;">
+                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 16px;">
+                    <h3 style="margin: 0;">${escapeHtml(doc.title)}</h3>
+                    <button class="btn btn-sm" id="closeDetail">✕</button>
+                </div>
+                <div class="item-meta" style="margin-bottom: 12px;">
+                    📂 ${escapeHtml(doc.category)} · 🆔 ${escapeHtml(doc.id)} · 🕒 ${escapeHtml(doc.created_at || '')}
+                </div>
+                <div style="background: var(--bg); padding: 12px; border-radius: 8px; margin-bottom: 16px;">
+                    <strong>摘要</strong>
+                    <p style="margin: 4px 0 0;">${escapeHtml(doc.summary || '无')}</p>
+                </div>
+                <div style="white-space: pre-wrap; line-height: 1.7;">${escapeHtml(doc.content || '无内容')}</div>
+            </div>
+        `;
+        document.body.appendChild(overlay);
+
+        const closeModal = () => {
+            overlay.classList.remove('active');
+            setTimeout(() => overlay.remove(), 200);
+        };
+        overlay.addEventListener('click', (e) => {
+            if (e.target === overlay) closeModal();
+        });
+        overlay.querySelector('#closeDetail').addEventListener('click', closeModal);
+    },
+
+// ── 删除 ──
+
+    async deleteItem(docId) {
+        if (!confirm('确定要删除这条知识吗？此操作不可撤销。')) return;
+        const res = await api('DELETE', `/api/knowledge/${docId}`);
+        if (res.status === 'ok') {
+            document.getElementById('knowledgeSearchBtn').click();
+        }
+    },
+
+    // ── 重命名 ──
+
+    startRename(docId, oldTitle) {
+        const newTitle = prompt('请输入新标题：', oldTitle);
+        if (!newTitle || newTitle.trim() === oldTitle || !newTitle.trim()) return;
+        this.doRename(docId, newTitle.trim());
+    },
+
+    async doRename(docId, newTitle) {
+        const res = await api('PUT', `/api/knowledge/${docId}`, { title: newTitle });
+        if (res.status === 'ok') {
+            document.getElementById('knowledgeSearchBtn').click();
+        }
+    },
+
+    renderKnowledgeList(items) {
+        if (!items || items.length === 0) {
+            return `
+                <div class="empty-state">
+                    <div class="empty-state-icon">📚</div>
+                    <div class="empty-state-title">知识库为空</div>
+                    <div class="empty-state-desc">点击"导入知识"添加您的第一条知识</div>
+                </div>
+            `;
+        }
+
+        return `
+            <div class="item-list">
+                ${items.map(item => `
+                    <div class="item-card" style="display: flex; justify-content: space-between; align-items: center;">
+                        <div style="flex: 1; cursor: pointer;" onclick="window._kbShowDetail('${escapeHtml(item.id)}')">
+                            <div class="item-title">${escapeHtml(item.title)}</div>
+                            <div class="item-meta">
+                                📂 ${escapeHtml(item.category)}${item.sub_category ? ' > ' + escapeHtml(item.sub_category) : ''} · 🆔 ${escapeHtml(item.id)} · 🕒 ${escapeHtml((item.created_at || '').substring(0, 10))}
+                            </div>
+                        </div>
+                        <div style="display: flex; gap: 6px; flex-shrink: 0; margin-left: 12px;">
+                            <button class="btn btn-sm" title="重命名"
+                                onclick="event.stopPropagation(); window._kbRename('${escapeHtml(item.id)}', '${escapeHtml(item.title).replace(/'/g, "\\'")}')">
+                                ✏️
+                            </button>
+                            <button class="btn btn-sm btn-danger" title="删除"
+                                onclick="event.stopPropagation(); window._kbDelete('${escapeHtml(item.id)}')">
+                                🗑️
+                            </button>
+                        </div>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+    },
+
+    /**
+     * 模拟面试
+     */
+    async interview() {
+        const catsRes = await api('GET', '/api/categories');
+        const categories = catsRes.data || {};
+
+        setTimeout(() => {
+            this.initInterviewPage(categories);
+        }, 0);
+
+        return `
+            <div class="page-header">
+                <h2>🎯 模拟面试</h2>
+                <p>选择知识领域，AI 模拟面试官出题并评估回答</p>
+            </div>
+
+            <div class="card">
+                <div class="card-body">
+                    <div class="tabs">
+                        <button class="tab active" data-tab="batch">📋 批量出题</button>
+                        <button class="tab" data-tab="interactive">💬 交互模式</button>
+                    </div>
+
+                    <!-- 批量出题 -->
+                    <div class="tab-content active" id="tab-batch">
+                        <div class="form-row">
+                            <div>
+                                <label>主类</label>
+                                <select id="batchMainCategory">
+                                    <option value="">选择主类</option>
+                                    ${Object.keys(categories).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div>
+                                <label>子类</label>
+                                <select id="batchSubCategory">
+                                    <option value="">全部子类</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label>难度</label>
+                                <select id="batchDifficulty">
+                                    <option>简单</option>
+                                    <option selected>中等</option>
+                                    <option>困难</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label>题目数量</label>
+                                <input type="number" id="batchNum" value="5" min="1" max="10">
+                            </div>
+                        </div>
+                        <button class="btn btn-primary btn-lg" id="generateBatchBtn">
+                            🎯 生成面试题
+                        </button>
+                        <div id="batchResult"></div>
+                    </div>
+
+                    <!-- 交互模式 -->
+                    <div class="tab-content" id="tab-interactive">
+                        <div class="form-row">
+                            <div>
+                                <label>主类</label>
+                                <select id="interactiveMainCategory">
+                                    <option value="">选择主类</option>
+                                    ${Object.keys(categories).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div>
+                                <label>子类</label>
+                                <select id="interactiveSubCategory">
+                                    <option value="">全部子类</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label>难度</label>
+                                <select id="interactiveDifficulty">
+                                    <option>简单</option>
+                                    <option selected>中等</option>
+                                    <option>困难</option>
+                                </select>
+                            </div>
+                        </div>
+                        <button class="btn btn-secondary" id="getQuestionBtn">🎯 出题</button>
+                        <div id="questionArea" style="margin-top: 16px;"></div>
+                        <div class="form-group" style="margin-top: 16px;">
+                            <label>你的回答</label>
+                            <textarea id="answerInput" rows="5" placeholder="仔细思考后输入回答..."></textarea>
+                        </div>
+                        <button class="btn btn-primary" id="submitAnswerBtn">📝 提交回答</button>
+                        <div id="evaluationResult"></div>
+                    </div>
+                </div>
+            </div>
+        `;
+    },
+
+    initInterviewPage(categories) {
+        const self = this;
+        // Global helper for save-to-records button
+        window._saveRecord = async (question, answer, category, subCategory, qType, difficulty, source) => {
+            const res = await api('POST', '/api/records', { question, answer, category, sub_category: subCategory, q_type: qType, difficulty, source });
+            if (res.status === 'ok') {
+                Toast.show('已加入记录', 'success');
+            }
+        };
+
+        // Tab switching
+        document.querySelectorAll('.tab').forEach(tab => {
+            tab.addEventListener('click', () => {
+                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+                document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+                tab.classList.add('active');
+                document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
+            });
+        });
+
+        // Category linkage for batch mode
+        const batchMain = document.getElementById('batchMainCategory');
+        const batchSub = document.getElementById('batchSubCategory');
+        batchMain.addEventListener('change', () => {
+            batchSub.innerHTML = '<option value="">全部子类</option>';
+            const subs = categories[batchMain.value] || [];
+            subs.forEach(s => { batchSub.innerHTML += `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`; });
+        });
+
+        // Category linkage for interactive mode
+        const intMain = document.getElementById('interactiveMainCategory');
+        const intSub = document.getElementById('interactiveSubCategory');
+        intMain.addEventListener('change', () => {
+            intSub.innerHTML = '<option value="">全部子类</option>';
+            const subs = categories[intMain.value] || [];
+            subs.forEach(s => { intSub.innerHTML += `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`; });
+        });
+
+        // ── 批量出题 SSE ──
+        document.getElementById('generateBatchBtn').addEventListener('click', () => {
+            const category = batchMain.value;
+            const subCategory = batchSub.value;
+            const difficulty = document.getElementById('batchDifficulty').value;
+            const num = document.getElementById('batchNum').value;
+            const resultDiv = document.getElementById('batchResult');
+
+            if (!category) { resultDiv.innerHTML = '<div class="result-box error">请选择主类</div>'; return; }
+
+            let elapsed = 0;
+            const timerId = setInterval(() => {
+                elapsed++;
+                const el = resultDiv.querySelector('.loading-text');
+                if (el) el.textContent = `正在生成面试题... (${elapsed}s)`;
+            }, 1000);
+
+            resultDiv.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span><span class="loading-text">正在生成面试题... (0s)</span></div>';
+
+            const formData = new URLSearchParams();
+            formData.append('category', category);
+            formData.append('sub_category', subCategory);
+            formData.append('num', num);
+            formData.append('difficulty', difficulty);
+
+            fetch('/api/interview/generate/stream', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: formData.toString() })
+                .then(response => {
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    let cardCount = 0;
+
+                    function processChunk() {
+                        reader.read().then(({ done, value }) => {
+                            if (done) { clearInterval(timerId); return; }
+                            buffer += decoder.decode(value, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop() || '';
+
+                            for (const line of lines) {
+                                if (line.startsWith('event: ')) continue;
+                                if (line.startsWith('data: ')) {
+                                    try {
+                                        const data = JSON.parse(line.substring(6));
+                                        if (data.html) {
+                                            if (cardCount === 0) resultDiv.innerHTML = '';
+                                            resultDiv.innerHTML += data.html;
+                                            cardCount++;
+                                        }
+                                    } catch(e) {}
+                                }
+                            }
+                            processChunk();
+                        });
+                    }
+                    processChunk();
+                })
+                .catch(err => { clearInterval(timerId); resultDiv.innerHTML = `<div class="result-box error">生成失败: ${escapeHtml(err.message)}</div>`; });
+        });
+
+        // ── 交互模式 SSE ──
+        document.getElementById('getQuestionBtn').addEventListener('click', () => {
+            const category = intMain.value;
+            const subCategory = intSub.value;
+            const difficulty = document.getElementById('interactiveDifficulty').value;
+            const qArea = document.getElementById('questionArea');
+            const evalDiv = document.getElementById('evaluationResult');
+
+            if (!category) { qArea.innerHTML = '<div class="result-box error">请选择主类</div>'; return; }
+
+            let elapsed = 0;
+            const timerId = setInterval(() => {
+                elapsed++;
+                const el = qArea.querySelector('.loading-text');
+                if (el) el.textContent = `正在出题... (${elapsed}s)`;
+            }, 1000);
+
+            qArea.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span><span class="loading-text">正在出题... (0s)</span></div>';
+            evalDiv.innerHTML = '';
+
+            const formData = new URLSearchParams();
+            formData.append('category', category);
+            formData.append('sub_category', subCategory);
+            formData.append('difficulty', difficulty);
+
+            fetch('/api/interview/interactive/stream', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: formData.toString() })
+                .then(response => {
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    function read() {
+                        reader.read().then(({ done, value }) => {
+                            if (done) { clearInterval(timerId); return; }
+                            buffer += decoder.decode(value, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop() || '';
+                            for (const line of lines) {
+                                if (line.startsWith('event: ')) continue;
+                                if (line.startsWith('data: ')) {
+                                    try {
+                                        const data = JSON.parse(line.substring(6));
+                                        if (data.html) qArea.innerHTML = data.html;
+                                    } catch(e) {}
+                                }
+                            }
+                            read();
+                        });
+                    }
+                    read();
+                })
+                .catch(err => {
+                    clearInterval(timerId);
+                    qArea.innerHTML = `<div class="result-box error">出题失败: ${escapeHtml(err.message)}</div>`;
+                });
+        });
+
+        // ── 提交评估 SSE ──
+        document.getElementById('submitAnswerBtn').addEventListener('click', () => {
+            const answer = document.getElementById('answerInput').value.trim();
+            const evalDiv = document.getElementById('evaluationResult');
+            if (!answer) { evalDiv.innerHTML = '<div class="result-box error">请输入回答</div>'; return; }
+
+            let elapsed = 0;
+            const timerId = setInterval(() => {
+                elapsed++;
+                const el = evalDiv.querySelector('.loading-text');
+                if (el) el.textContent = `正在评估... (${elapsed}s)`;
+            }, 1000);
+
+            evalDiv.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span><span class="loading-text">正在评估... (0s)</span></div>';
+
+            const formData = new URLSearchParams();
+            formData.append('answer', answer);
+
+            fetch('/api/interview/evaluate/stream', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: formData.toString() })
+                .then(response => {
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    function read() {
+                        reader.read().then(({ done, value }) => {
+                            if (done) { clearInterval(timerId); return; }
+                            buffer += decoder.decode(value, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop() || '';
+                            for (const line of lines) {
+                                if (line.startsWith('event: ')) continue;
+                                if (line.startsWith('data: ')) {
+                                    try {
+                                        const data = JSON.parse(line.substring(6));
+                                        if (data.html) evalDiv.innerHTML = data.html;
+                                    } catch(e) {}
+                                }
+                            }
+                            read();
+                        });
+                    }
+                    read();
+                })
+                .catch(err => {
+                    clearInterval(timerId);
+                    evalDiv.innerHTML = `<div class="result-box error">评估失败: ${escapeHtml(err.message)}</div>`;
+                });
+        });
+    },
+
+    /**
+     * 智能问答（带会话管理）
+     */
+    async chat() {
+        let sessions = [];
+        try {
+            const res = await api('GET', '/api/sessions');
+            sessions = res.data?.sessions || [];
+        } catch (e) { console.error('Failed to load sessions:', e); }
+        state.sessions = sessions;
+        state.currentSessionId = null;
+
+        setTimeout(() => { this.initChatPage(); }, 0);
+
+        const sessionListHtml = sessions.map(s => {
+            const summary = escapeHtml(s.summary || '新会话');
+            const time = (s.last_active || '').slice(0, 16).replace('T', ' ');
+            return `<div class="session-item" data-sid="${escapeHtml(s.session_id)}">
+                <div class="session-item-title">${summary}</div>
+                <div class="session-item-meta">${time} · ${s.message_count || 0}条</div>
+                <button class="session-delete-btn" data-sid="${escapeHtml(s.session_id)}" title="删除">✕</button>
+            </div>`;
+        }).join('');
+
+        return `
+            <div class="page-header">
+                <h2>💬 智能问答</h2>
+                <p>基于知识库的智能问答，支持多轮对话记忆</p>
+            </div>
+            <div class="chat-layout">
+                <div class="session-sidebar">
+                    <button class="btn btn-primary btn-sm session-new-btn" style="width:100%;margin-bottom:12px;">+ 新建对话</button>
+                    <div class="session-list">
+                        ${sessionListHtml || '<div class="empty-state" style="padding:20px"><div class="empty-state-desc">暂无对话</div></div>'}
+                    </div>
+                </div>
+                <div class="chat-main">
+                    <div id="chatMessages" class="chat-messages-area">
+                        <div class="empty-state">
+                            <div class="empty-state-icon">💬</div>
+                            <div class="empty-state-title">开始对话</div>
+                            <div class="empty-state-desc">在下方输入问题，AI 会基于知识库回答</div>
+                        </div>
+                    </div>
+                    <div class="chat-input-bar">
+                        <input type="text" id="chatInput" placeholder="输入问题..."
+                            onkeypress="if(event.key==='Enter')document.getElementById('chatSendBtn').click()">
+                        <button class="btn btn-primary" id="chatSendBtn">发送</button>
+                    </div>
+                </div>
+            </div>
+        `;
+    },
+
+    initChatPage() {
+        const self = this;
+        const input = document.getElementById('chatInput');
+        const sendBtn = document.getElementById('chatSendBtn');
+        const msgDiv = document.getElementById('chatMessages');
+
+        // ── 新建对话 ──
+        document.querySelector('.session-new-btn')?.addEventListener('click', () => {
+            state.currentSessionId = null;
+            msgDiv.innerHTML = `<div class="empty-state">
+                <div class="empty-state-icon">💬</div>
+                <div class="empty-state-title">开始对话</div>
+                <div class="empty-state-desc">在下方输入问题，AI 会基于知识库回答</div>
+            </div>`;
+            document.querySelectorAll('.session-item').forEach(el => el.classList.remove('active'));
+        });
+
+        // ── 会话列表事件委托 ──
+        document.querySelector('.session-list')?.addEventListener('click', async (e) => {
+            const deleteBtn = e.target.closest('.session-delete-btn');
+            if (deleteBtn) {
+                e.stopPropagation();
+                const sid = deleteBtn.dataset.sid;
+                const confirmed = await ConfirmDialog.show('删除对话', '确定要删除这个对话吗？');
+                if (!confirmed) return;
+                try {
+                    await api('DELETE', `/api/sessions/${sid}`);
+                    deleteBtn.closest('.session-item').remove();
+                    if (state.currentSessionId === sid) {
+                        state.currentSessionId = null;
+                        msgDiv.innerHTML = `<div class="empty-state">
+                            <div class="empty-state-icon">💬</div>
+                            <div class="empty-state-title">开始对话</div>
+                            <div class="empty-state-desc">在下方输入问题，AI 会基于知识库回答</div>
+                        </div>`;
+                    }
+                    Toast.show('对话已删除', 'success');
+                } catch (err) {
+                    Toast.show('删除失败', 'error');
+                }
+                return;
+            }
+            const item = e.target.closest('.session-item');
+            if (item) {
+                const sid = item.dataset.sid;
+                await self._loadChatSession(sid, msgDiv);
+            }
+        });
+
+        // ── 发送消息 ──
+        const sendMessage = () => {
+            const message = input.value.trim();
+            if (!message) return;
+            input.value = '';
+            if (msgDiv.querySelector('.empty-state')) msgDiv.innerHTML = '';
+
+            msgDiv.innerHTML += `<div class="chat-msg chat-user"><div class="chat-bubble">${escapeHtml(message)}</div></div>`;
+
+            const loadingId = 'loading_' + Date.now();
+            msgDiv.innerHTML += `<div class="chat-msg chat-ai" id="${loadingId}"><div class="chat-bubble"><span class="spinner-sm"></span> 思考中...</div></div>`;
+            msgDiv.scrollTop = msgDiv.scrollHeight;
+
+            const formData = new URLSearchParams();
+            formData.append('message', message);
+            formData.append('stream_mode', 'qa');
+            if (state.currentSessionId) {
+                formData.append('session_id', state.currentSessionId);
+            }
+
+            let fullAnswer = '';
+            let sourceTitles = [];
+
+            fetch('/api/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: formData.toString() })
+                .then(response => {
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+
+                    function read() {
+                        reader.read().then(({ done, value }) => {
+                            if (done) { finishMessage(); return; }
+                            buffer += decoder.decode(value, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop() || '';
+
+                            for (const line of lines) {
+                                if (line.startsWith('event: ')) continue;
+                                if (line.startsWith('data: ')) {
+                                    try {
+                                        const data = JSON.parse(line.substring(6));
+                                        if (data.session_id && !state.currentSessionId) {
+                                            state.currentSessionId = data.session_id;
+                                        }
+                                        if (data.token) {
+                                            fullAnswer += data.token;
+                                            updateBubble();
+                                        }
+                                        if (data.source_titles && data.source_titles.length > 0) {
+                                            sourceTitles = data.source_titles;
+                                        }
+                                    } catch(e) {}
+                                }
+                            }
+                            msgDiv.scrollTop = msgDiv.scrollHeight;
+                            read();
+                        });
+                    }
+
+                    function updateBubble() {
+                        const el = document.getElementById(loadingId);
+                        if (el) el.querySelector('.chat-bubble').innerHTML = escapeHtml(fullAnswer).replace(/\n/g, '<br>');
+                    }
+
+                    function finishMessage() {
+                        const el = document.getElementById(loadingId);
+                        if (!el) return;
+                        let html = escapeHtml(fullAnswer).replace(/\n/g, '<br>');
+                        if (sourceTitles.length > 0) {
+                            html += '<div style="margin-top:12px;padding:8px 12px;background:rgba(0,0,0,0.05);border-radius:8px;font-size:0.85em">📄 参考来源：' + sourceTitles.map(t => escapeHtml(t)).join('、') + '</div>';
+                        }
+                        const safeQ = encodeURIComponent(message.substring(0, 200));
+                        const safeA = encodeURIComponent(fullAnswer.substring(0, 500));
+                        html += '<div style="margin-top:8px;text-align:right"><button class="btn btn-sm" onclick="window._saveChatMsg(\'' + safeQ + '\',\'' + safeA + '\')">📋 加入记录</button></div>';
+                        el.querySelector('.chat-bubble').innerHTML = html;
+                        el.querySelector('.spinner-sm')?.remove();
+                        msgDiv.scrollTop = msgDiv.scrollHeight;
+                        refreshSessionList();
+                    }
+
+                    read();
+                })
+                .catch(err => {
+                    const el = document.getElementById(loadingId);
+                    if (el) el.querySelector('.chat-bubble').innerHTML = `<span style="color:var(--danger)">发送失败: ${escapeHtml(err.message)}</span>`;
+                });
+        };
+
+        window._saveChatMsg = async (encQ, encA) => {
+            const q = decodeURIComponent(encQ);
+            const a = decodeURIComponent(encA);
+            const res = await api('POST', '/api/records', { question: q, answer: a });
+            if (res.status === 'ok') Toast.show('已加入记录', 'success');
+        };
+
+        sendBtn.addEventListener('click', sendMessage);
+    },
+
+    async _loadChatSession(sessionId, msgDiv) {
+        state.currentSessionId = sessionId;
+        document.querySelectorAll('.session-item').forEach(el => {
+            el.classList.toggle('active', el.dataset.sid === sessionId);
+        });
+        try {
+            const res = await api('GET', `/api/sessions/${sessionId}`);
+            const messages = res.data?.messages || [];
+            if (messages.length === 0) {
+                msgDiv.innerHTML = `<div class="empty-state">
+                    <div class="empty-state-icon">💬</div>
+                    <div class="empty-state-title">空对话</div>
+                    <div class="empty-state-desc">开始输入消息吧</div>
+                </div>`;
+                return;
+            }
+            msgDiv.innerHTML = messages.map(msg => {
+                const isUser = msg.role === 'user';
+                const cls = isUser ? 'chat-user' : 'chat-ai';
+                return `<div class="chat-msg ${cls}"><div class="chat-bubble">${escapeHtml(msg.content).replace(/\n/g, '<br>')}</div></div>`;
+            }).join('');
+            msgDiv.scrollTop = msgDiv.scrollHeight;
+        } catch (err) {
+            msgDiv.innerHTML = `<div class="result-box error">加载对话失败: ${escapeHtml(err.message)}</div>`;
+        }
+    },
+
+
+    /**
+     * 记录管理
+     */
+    async records() {
+        const [statsRes, recordsRes] = await Promise.all([
+            api('GET', '/api/stats'),
+            api('GET', '/api/records')
+        ]);
+
+        const stats = statsRes.data || {};
+        const records = recordsRes.data || [];
+        const byType = stats.records_by_type || {};
+
+        setTimeout(() => {
+            this.initRecordsPage();
+        }, 0);
+
+        const typeStats = Object.entries(byType).map(([type, count]) => `
+            <div class="stat-card">
+                <div class="stat-value" style="font-size: 28px;">${count}</div>
+                <div class="stat-label">${escapeHtml(type)}</div>
+            </div>
+        `).join('');
+
+        // Store records data for detail modal
+        window._recordsData = records;
+
+        window._showRecordDetail = (idx) => {
+            const item = window._recordsData[idx];
+            if (!item) return;
+            const overlay = document.getElementById('recordDetailOverlay');
+            const body = document.getElementById('recordDetailBody');
+            const header = document.getElementById('recordDetailHeader');
+
+            header.textContent = item.question ? item.question.slice(0, 60) : '记录详情';
+
+            let html = '';
+            // Question
+            html += '<div style="margin-bottom:16px;">';
+            html += '<div style="font-weight:600;color:var(--primary);margin-bottom:6px;">问题</div>';
+            html += '<div style="background:var(--primary-light);padding:12px 16px;border-radius:var(--radius);line-height:1.7;">' + escapeHtml(item.question || '') + '</div>';
+            html += '</div>';
+
+            // Answer - parse structured fields if present
+            const answer = item.answer || '';
+            const metaMatch = answer.match(/^【类型】(.+)\n【难度】(.+)\n【分类】(.+)\n【来源】(.+)\n\n([\s\S]*)$/);
+
+            if (metaMatch) {
+                // Interview record with structured metadata
+                html += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">';
+                html += '<span class="tag tag-primary">' + escapeHtml(metaMatch[1].trim()) + '</span>';
+                html += '<span class="tag tag-warning">' + escapeHtml(metaMatch[2].trim()) + '</span>';
+                html += '<span class="tag tag-info">' + escapeHtml(metaMatch[3].trim()) + '</span>';
+                if (metaMatch[4].trim()) html += '<span class="tag tag-success">' + escapeHtml(metaMatch[4].trim()) + '</span>';
+                html += '</div>';
+                html += '<div style="font-weight:600;color:var(--primary);margin-bottom:6px;">参考答案</div>';
+                html += '<div style="background:var(--bg);padding:12px 16px;border-radius:var(--radius);line-height:1.7;white-space:pre-wrap;">' + escapeHtml(metaMatch[5].trim()) + '</div>';
+            } else {
+                // Chat or plain record - show as conversation
+                html += '<div style="font-weight:600;color:var(--primary);margin-bottom:6px;">回答</div>';
+                html += '<div style="background:var(--bg);padding:12px 16px;border-radius:var(--radius);line-height:1.7;white-space:pre-wrap;">' + escapeHtml(answer) + '</div>';
+            }
+
+            // Metadata footer
+            html += '<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border-light);display:flex;gap:12px;font-size:0.85em;color:var(--text-tertiary);">';
+            if (item.category) html += '<span>📂 ' + escapeHtml(item.category) + '</span>';
+            if (item.created_at) html += '<span>🕐 ' + item.created_at.slice(0, 16).replace('T', ' ') + '</span>';
+            html += '</div>';
+
+            body.innerHTML = html;
+            overlay.className = 'modal-overlay active';
+
+            // Delete button
+            window._deleteRecordFromDetail = async () => {
+                const confirmed = await ConfirmDialog.show('删除记录', '确定要删除这条记录吗？');
+                if (!confirmed) return;
+                const res = await api('DELETE', '/api/notes/' + item.id);
+                if (res.status === 'ok') {
+                    overlay.className = 'modal-overlay';
+                    Toast.show('已删除', 'success');
+                    loadPage('records');
+                }
+            };
+        };
+
+        window._closeRecordDetail = () => {
+            document.getElementById('recordDetailOverlay').className = 'modal-overlay';
+        };
+
+        const rows = records.map((item, index) => `
+            <tr style="cursor:pointer" onclick="window._showRecordDetail(${index})">
+                <td>${index + 1}</td>
+                <td><span class="tag tag-primary">${escapeHtml(item.type || 'qa')}</span></td>
+                <td>${escapeHtml((item.question || '').slice(0, 80))}</td>
+                <td>${(item.created_at || '').slice(0, 10)}</td>
+                <td>${escapeHtml(item.category || '')}</td>
+            </tr>
+        `).join('') || `
+            <tr>
+                <td colspan="5" style="text-align: center; padding: 40px; color: var(--text-tertiary);">
+                    暂无记录
+                </td>
+            </tr>
+        `;
+
+        return `
+            <div class="page-header">
+                <h2>📋 记录管理</h2>
+                <p>查看和管理问答记录</p>
+            </div>
+
+            <div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));">
+                <div class="stat-card">
+                    <div class="stat-value">${stats.records_total || 0}</div>
+                    <div class="stat-label">总记录</div>
+                </div>
+                ${typeStats}
+            </div>
+
+            <div class="card">
+                <div class="card-body">
+                    <div class="table-container">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>#</th>
+                                    <th>类型</th>
+                                    <th>问题</th>
+                                    <th>时间</th>
+                                    <th>分类</th>
+                                </tr>
+                            </thead>
+                            <tbody>${rows}</tbody>
+                        </table>
+                    </div>
+
+                    <div class="form-row" style="margin-top: 20px; margin-bottom: 0;">
+                        <div style="flex: 0 0 auto;">
+                            <button class="btn btn-secondary" id="exportBtn">📥 导出 JSON</button>
+                        </div>
+                        <div style="flex: 0 0 auto;">
+                            <button class="btn btn-danger" id="clearBtn">🗑️ 清空记录</button>
+                        </div>
+                        <div id="recordsActionResult"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-overlay" id="recordDetailOverlay">
+                <div class="modal" style="max-width:640px;max-height:80vh;display:flex;flex-direction:column;">
+                    <div class="modal-header" style="display:flex;justify-content:space-between;align-items:center;">
+                        <h3 id="recordDetailHeader">记录详情</h3>
+                        <button class="btn btn-sm" onclick="window._closeRecordDetail()" style="font-size:18px;padding:4px 8px;">✕</button>
+                    </div>
+                    <div class="modal-body" id="recordDetailBody" style="overflow-y:auto;flex:1;"></div>
+                    <div class="modal-footer">
+                        <button class="btn btn-danger btn-sm" onclick="window._deleteRecordFromDetail()">🗑️ 删除</button>
+                        <button class="btn btn-secondary btn-sm" onclick="window._closeRecordDetail()">关闭</button>
+                    </div>
+                </div>
+            </div>
+        `;
+    },
+
+    initRecordsPage() {
+        // 导出
+        document.getElementById('exportBtn').addEventListener('click', async () => {
+            const resultDiv = document.getElementById('recordsActionResult');
+            try {
+                const res = await api('GET', '/api/records/export');
+                if (res.status === 'ok') {
+                    resultDiv.innerHTML = `<span class="tag tag-success">导出成功: ${escapeHtml(res.data?.path || '')}</span>`;
+                } else {
+                    resultDiv.innerHTML = `<span class="tag tag-danger">${escapeHtml(res.msg)}</span>`;
+                }
+            } catch (error) {
+                resultDiv.innerHTML = `<span class="tag tag-danger">导出失败</span>`;
+            }
+        });
+
+        // 清空
+        document.getElementById('clearBtn').addEventListener('click', async () => {
+            const confirmed = await ConfirmDialog.show('确认清空', '确定要清空所有记录吗？此操作不可恢复。');
+            if (!confirmed) return;
+
+            const resultDiv = document.getElementById('recordsActionResult');
+            try {
+                const res = await api('DELETE', '/api/records');
+                if (res.status === 'ok') {
+                    resultDiv.innerHTML = `<span class="tag tag-success">已清空 ${res.data?.cleared || 0} 条记录</span>`;
+                    setTimeout(() => loadPage('records'), 1500);
+                } else {
+                    resultDiv.innerHTML = `<span class="tag tag-danger">${escapeHtml(res.msg)}</span>`;
+                }
+            } catch (error) {
+                resultDiv.innerHTML = `<span class="tag tag-danger">清空失败</span>`;
+            }
+        });
+    }
+};
+
+// ========================================
+// 会话列表刷新
+// ========================================
+
+async function refreshSessionList() {
+    try {
+        const res = await api('GET', '/api/sessions');
+        const sessions = res.data?.sessions || [];
+        state.sessions = sessions;
+        const listEl = document.querySelector('.session-list');
+        if (!listEl) return;
+        if (sessions.length === 0) {
+            listEl.innerHTML = '<div class="empty-state" style="padding:20px"><div class="empty-state-desc">暂无对话</div></div>';
+            return;
+        }
+        listEl.innerHTML = sessions.map(s => {
+            const summary = escapeHtml(s.summary || '新会话');
+            const time = (s.last_active || '').slice(0, 16).replace('T', ' ');
+            const isActive = s.session_id === state.currentSessionId;
+            return `<div class="session-item${isActive ? ' active' : ''}" data-sid="${escapeHtml(s.session_id)}">
+                <div class="session-item-title">${summary}</div>
+                <div class="session-item-meta">${time} · ${s.message_count || 0}条</div>
+                <button class="session-delete-btn" data-sid="${escapeHtml(s.session_id)}" title="删除">✕</button>
+            </div>`;
+        }).join('');
+    } catch (e) {
+        console.error('Failed to refresh sessions:', e);
+    }
+}
+
+// ========================================
+// 导航和路由
+// ========================================
+
+const pageTitles = {
+    dashboard: '仪表盘',
+    import: '导入知识',
+    knowledge: '知识库',
+    interview: '模拟面试',
+    chat: '智能问答',
+    records: '记录管理'
+};
+
+async function loadPage(pageName) {
+    if (!Pages[pageName]) {
+        console.error('Unknown page:', pageName);
+        return;
+    }
+
+    state.currentPage = pageName;
+
+    // 更新导航状态
+    document.querySelectorAll('.nav-item').forEach(item => {
+        item.classList.toggle('active', item.dataset.page === pageName);
+    });
+
+    // 更新页面标题
+    document.getElementById('pageTitle').textContent = pageTitles[pageName] || pageName;
+
+    // 显示加载
+    Loading.show();
+
+    try {
+        const content = await Pages[pageName]();
+        const contentArea = document.getElementById('contentArea');
+        contentArea.innerHTML = content;
+        contentArea.classList.add('fade-in');
+        setTimeout(() => contentArea.classList.remove('fade-in'), 300);
+    } catch (error) {
+        document.getElementById('contentArea').innerHTML = `
+            <div class="result-box error">页面加载失败: ${escapeHtml(error.message)}</div>
+        `;
+    } finally {
+        Loading.hide();
+    }
+
+    // 移动端关闭菜单
+    if (window.innerWidth <= 768) {
+        document.querySelector('.sidebar').classList.remove('active');
+        document.querySelector('.sidebar-overlay')?.classList.remove('active');
+    }
+}
+
+function navigateTo(page) {
+    loadPage(page);
+}
+
+// ========================================
+// 初始化
+// ========================================
+
+document.addEventListener('DOMContentLoaded', () => {
+    // 初始化确认对话框
+    ConfirmDialog.init();
+
+    // 导航点击事件
+    document.querySelectorAll('.nav-item').forEach(item => {
+        item.addEventListener('click', (e) => {
+            e.preventDefault();
+            loadPage(item.dataset.page);
+        });
+    });
+
+    // 刷新按钮
+    document.getElementById('refreshBtn').addEventListener('click', () => {
+        loadPage(state.currentPage);
+        Toast.show('页面已刷新', 'success');
+    });
+
+    // 移动端菜单切换
+    const menuToggle = document.getElementById('menuToggle');
+    const sidebar = document.querySelector('.sidebar');
+
+    // 创建遮罩层
+    const overlay = document.createElement('div');
+    overlay.className = 'sidebar-overlay';
+    document.body.appendChild(overlay);
+
+    menuToggle.addEventListener('click', () => {
+        sidebar.classList.toggle('active');
+        overlay.classList.toggle('active');
+    });
+
+    overlay.addEventListener('click', () => {
+        sidebar.classList.remove('active');
+        overlay.classList.remove('active');
+    });
+
+    // 加载默认页面
+    loadPage(CONFIG.DEFAULT_PAGE);
+});
