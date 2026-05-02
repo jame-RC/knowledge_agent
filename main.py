@@ -573,13 +573,74 @@ async def import_file(file: UploadFile = File(...)):
     tmp.parent.mkdir(parents=True, exist_ok=True)
     content = await file.read()
     tmp.write_bytes(content)
-    try:
-        result = kb.import_file(str(tmp))
-        kb_cached.invalidate_cache()
-        return _ok({"result": result})
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+
+    async def generate():
+        try:
+            # Phase 1: 提取文本
+            yield _sse_event("progress", {"phase": "extract", "message": "正在解析文件...", "progress": 10})
+            await asyncio.sleep(0)
+
+            fp = Path(str(tmp))
+            text = await asyncio.to_thread(kb._extract_text, fp)
+            if not text.strip():
+                yield _sse_event("error", {"message": "未能从文件提取到文本内容"})
+                return
+
+            # Phase 2: 分类
+            yield _sse_event("progress", {"phase": "classify", "message": "正在自动分类...", "progress": 30})
+            await asyncio.sleep(0)
+            main_cat, sub_cat = await asyncio.to_thread(kb._classify, text)
+
+            # Phase 3: 摘要
+            yield _sse_event("progress", {"phase": "summarize", "message": "正在生成摘要...", "progress": 60})
+            await asyncio.sleep(0)
+            summary = await asyncio.to_thread(kb._summarize, text)
+
+            # Phase 4: 构建文档 + 索引
+            yield _sse_event("progress", {"phase": "index", "message": "正在构建向量索引...", "progress": 85})
+            await asyncio.sleep(0)
+
+            doc_id = hashlib.md5(text[:500].encode()).hexdigest()[:12]
+            title = fp.stem or f"knowledge_{doc_id}"
+            source_info = {"source": str(fp), "type": "file", "file_ext": suffix}
+
+            def store():
+                cat_dir = config.get_category_dir(main_cat, sub_cat)
+                doc = {
+                    "id": doc_id, "title": title,
+                    "category": main_cat, "sub_category": sub_cat,
+                    "summary": summary, "content": text, "metadata": source_info,
+                    "created_at": datetime.now().isoformat(),
+                }
+                cat_dir.mkdir(parents=True, exist_ok=True)
+                with open(cat_dir / f"{doc_id}.json", "w", encoding="utf-8") as f:
+                    json.dump(doc, f, ensure_ascii=False, indent=2)
+                with open(cat_dir / f"{doc_id}.md", "w", encoding="utf-8") as f:
+                    f.write(f"# {title}\n\n- **分类**: {main_cat} > {sub_cat}\n- **来源**: {source_info['source']}\n\n## 摘要\n\n{summary}\n\n## 正文\n\n{text}\n")
+                chunks = kb._chunk_text(text, doc_id)
+                kb._index_chunks(chunks)
+
+            await asyncio.to_thread(store)
+
+            yield _sse_event("progress", {"phase": "done", "message": "导入完成", "progress": 100})
+            yield _sse_event("done", {
+                "doc_id": doc_id,
+                "title": title,
+                "category": f"{main_cat} > {sub_cat}",
+                "message": f"✅ 已导入「{title}」→ {main_cat} > {sub_cat}"
+            })
+        except Exception as e:
+            yield _sse_event("error", {"message": str(e)})
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+    kb_cached.invalidate_cache()
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+    )
 
 
 @app.post("/api/knowledge/import-text")
@@ -592,12 +653,104 @@ def import_text(text: str = Form(""), title: str = Form("")):
 
 
 @app.post("/api/knowledge/import-url")
-def import_url(url: str = Form(""), depth: str = Form("single")):
+async def import_url_stream(url: str = Form(""), depth: str = Form("single")):
+    """SSE 流式导入 URL，支持进度反馈"""
     if not url.strip():
         return _err("请输入网址")
-    result = web_loader.load_url(url.strip(), depth=depth)
+
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    async def generate():
+        try:
+            # Phase 1: 获取网页
+            yield _sse_event("progress", {"phase": "fetch", "message": "正在获取网页内容...", "progress": 5})
+            await asyncio.sleep(0)
+
+            if depth == "full":
+                text = await asyncio.to_thread(web_loader._load_deep, url, "", None)
+                page_title = url
+            else:
+                text = await asyncio.to_thread(web_loader._fetch_url, url)
+                if not text.strip():
+                    yield _sse_event("error", {"message": f"无法获取网页内容: {url}"})
+                    return
+
+                # SPA 检测
+                if web_loader._needs_dynamic_render(text):
+                    yield _sse_event("progress", {"phase": "render", "message": "检测到动态页面，正在渲染...", "progress": 15})
+                    await asyncio.sleep(0)
+                    rendered = await asyncio.to_thread(web_loader._fetch_with_playwright, url)
+                    if rendered and len(web_loader._clean_html(rendered).strip()) > 500:
+                        text = rendered
+                    else:
+                        yield _sse_event("progress", {"phase": "crawl", "message": "正在深度抓取...", "progress": 15})
+                        await asyncio.sleep(0)
+                        text = await asyncio.to_thread(web_loader._load_deep, url, "", None)
+
+                # 清理 HTML
+                yield _sse_event("progress", {"phase": "clean", "message": "正在提取文本...", "progress": 25})
+                await asyncio.sleep(0)
+                text = await asyncio.to_thread(web_loader._clean_html, text)
+                if len(text) > 100000:
+                    text = text[:100000]
+                page_title = url
+
+            if not text.strip():
+                yield _sse_event("error", {"message": "未能从网页提取到文本内容"})
+                return
+
+            # Phase 2: 分类
+            yield _sse_event("progress", {"phase": "classify", "message": "正在自动分类...", "progress": 45})
+            await asyncio.sleep(0)
+            main_cat, sub_cat = await asyncio.to_thread(kb._classify, text)
+
+            # Phase 3: 摘要
+            yield _sse_event("progress", {"phase": "summarize", "message": "正在生成摘要...", "progress": 65})
+            await asyncio.sleep(0)
+            summary = await asyncio.to_thread(kb._summarize, text)
+
+            # Phase 4: 存储 + 索引
+            yield _sse_event("progress", {"phase": "index", "message": "正在构建向量索引...", "progress": 85})
+            await asyncio.sleep(0)
+
+            doc_id = hashlib.md5(text[:500].encode()).hexdigest()[:12]
+            title = page_title.split("/")[-1] or f"url_{doc_id}"
+            source_info = {"source": url, "type": "url"}
+
+            def store():
+                cat_dir = config.get_category_dir(main_cat, sub_cat)
+                doc = {
+                    "id": doc_id, "title": title,
+                    "category": main_cat, "sub_category": sub_cat,
+                    "summary": summary, "content": text, "metadata": source_info,
+                    "created_at": datetime.now().isoformat(),
+                }
+                cat_dir.mkdir(parents=True, exist_ok=True)
+                with open(cat_dir / f"{doc_id}.json", "w", encoding="utf-8") as f:
+                    json.dump(doc, f, ensure_ascii=False, indent=2)
+                with open(cat_dir / f"{doc_id}.md", "w", encoding="utf-8") as f:
+                    f.write(f"# {title}\n\n- **分类**: {main_cat} > {sub_cat}\n- **来源**: {url}\n\n## 摘要\n\n{summary}\n\n## 正文\n\n{text}\n")
+                chunks = kb._chunk_text(text, doc_id)
+                kb._index_chunks(chunks)
+
+            await asyncio.to_thread(store)
+
+            yield _sse_event("progress", {"phase": "done", "message": "导入完成", "progress": 100})
+            yield _sse_event("done", {
+                "doc_id": doc_id, "title": title,
+                "category": f"{main_cat} > {sub_cat}",
+                "message": f"✅ 已导入「{title}」→ {main_cat} > {sub_cat}"
+            })
+        except Exception as e:
+            yield _sse_event("error", {"message": str(e)})
+
     kb_cached.invalidate_cache()
-    return _ok({"result": result})
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+    )
 
 
 @app.put("/api/knowledge/{doc_id}")
@@ -632,7 +785,8 @@ async def interview_generate_stream(
     category: str = Form(""),
     sub_category: str = Form(""),
     num: int = Form(5),
-    difficulty: str = Form("中等")
+    difficulty: str = Form("中等"),
+    question_types: str = Form("")
 ):
     """SSE 流式面试题生成 — 逐题推送"""
     if not category:
@@ -666,7 +820,8 @@ async def interview_generate_stream(
                     category, sub_category, difficulty,
                     knowledge_texts=knowledge_texts,
                     source_titles=source_titles,
-                    previous_questions=previous_questions)
+                    previous_questions=previous_questions,
+                    question_types=question_types)
 
                 if not q:
                     yield f"event: error\ndata: {json.dumps({'message': f'第 {i+1} 道题生成失败，请重试'}, ensure_ascii=False)}\n\n"

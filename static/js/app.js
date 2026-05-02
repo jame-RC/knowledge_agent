@@ -388,6 +388,17 @@ const Pages = {
     },
 
     initImportPage() {
+        // 恢复之前导入的结果（跨页面保留）
+        if (window._importResults && window._importResults.length > 0) {
+            const resultDiv = document.getElementById('fileResult');
+            for (const r of window._importResults) {
+                resultDiv.innerHTML += `<div class="result-box success" style="margin-top:8px;">
+                    <strong>${escapeHtml(r.title || '')}:</strong> ${escapeHtml(r.message || '')}
+                </div>`;
+            }
+            window._importResults = [];
+        }
+
         // Tab 切换
         document.querySelectorAll('.tab').forEach(tab => {
             tab.addEventListener('click', () => {
@@ -452,7 +463,7 @@ const Pages = {
             }
         });
 
-        // URL 导入
+        // URL 导入（SSE 流式进度）
         document.getElementById('importUrlBtn').addEventListener('click', async () => {
             const url = document.getElementById('urlInput').value.trim();
             const resultDiv = document.getElementById('urlResult');
@@ -463,18 +474,68 @@ const Pages = {
                 return;
             }
 
-            const loadingMsg = depth === 'full'
-                ? '<span class="spinner-sm"></span> 正在深度抓取全部章节（可能需要几分钟）...'
-                : '<span class="spinner-sm"></span> 正在获取网页内容...';
-            resultDiv.innerHTML = `<div class="result-box info">${loadingMsg}</div>`;
+            resultDiv.innerHTML = `<div class="result-box info">
+                <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+                    <strong>${escapeHtml(url.substring(0, 60))}...</strong>
+                    <span class="progress-msg" style="font-size:0.85em;color:var(--text-tertiary);">准备中...</span>
+                </div>
+                <div style="background:var(--border-color);border-radius:4px;height:6px;overflow:hidden;">
+                    <div class="progress-fill" style="background:var(--primary);height:100%;width:0%;transition:width 0.3s;"></div>
+                </div>
+            </div>`;
 
             try {
-                const res = await api('POST', '/api/knowledge/import-url', { url, depth });
-                resultDiv.innerHTML = `<div class="result-box ${res.status === 'ok' ? 'success' : 'error'}">${escapeHtml(res.data?.result || res.msg)}</div>`;
-                if (res.status === 'ok') {
-                    document.getElementById('urlInput').value = '';
-                    document.getElementById('depthCheck').checked = false;
+                const resp = await fetch('/api/knowledge/import-url', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: new URLSearchParams({ url, depth })
+                });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+                const reader = resp.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                const self = this;
+                function processChunk() {
+                    reader.read().then(({ done, value }) => {
+                        if (done) {
+                            if (resultDiv.querySelector('.progress-fill')) {
+                                resultDiv.innerHTML = '<div class="result-box error">导入异常结束，请重试</div>';
+                            }
+                            return;
+                        }
+                        buffer += decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
+
+                        for (const line of lines) {
+                            if (line.startsWith('event: ')) continue;
+                            if (!line.startsWith('data: ')) continue;
+                            try {
+                                const data = JSON.parse(line.substring(6));
+                                if (data.progress !== undefined) {
+                                    const bar = resultDiv.querySelector('.progress-fill');
+                                    const msg = resultDiv.querySelector('.progress-msg');
+                                    if (bar) bar.style.width = data.progress + '%';
+                                    if (msg) msg.textContent = data.message || '';
+                                } else if (data.message && data.doc_id) {
+                                    resultDiv.innerHTML = `<div class="result-box success">${escapeHtml(data.message)}</div>`;
+                                    document.getElementById('urlInput').value = '';
+                                    document.getElementById('depthCheck').checked = false;
+                                    if (!window._importResults) window._importResults = [];
+                                    window._importResults.push(data);
+                                    return;
+                                } else if (data.message) {
+                                    resultDiv.innerHTML = `<div class="result-box error">${escapeHtml(data.message)}</div>`;
+                                    return;
+                                }
+                            } catch(e) {}
+                        }
+                        processChunk();
+                    });
                 }
+                processChunk();
             } catch (error) {
                 resultDiv.innerHTML = `<div class="result-box error">导入失败: ${escapeHtml(error.message)}</div>`;
             }
@@ -485,26 +546,94 @@ const Pages = {
         const fileList = document.getElementById('fileList');
         const resultDiv = document.getElementById('fileResult');
 
-        fileList.innerHTML = `<div class="result-box info">已选择 ${files.length} 个文件</div>`;
+        fileList.innerHTML = `<div class="result-box info">已选择 ${files.length} 个文件，开始导入...</div>`;
         resultDiv.innerHTML = '';
 
+        // 全局进度状态（跨页面保留）
+        if (!window._importProgress) window._importProgress = {};
+        if (!window._importResults) window._importResults = [];
+
         for (const file of files) {
+            const fileKey = file.name + '_' + Date.now();
+            window._importProgress[fileKey] = { name: file.name, phase: 'upload', progress: 0, message: '正在上传...' };
+
+            // 创建进度条
+            const barId = 'progress_' + fileKey.replace(/[^a-zA-Z0-9]/g, '_');
+            resultDiv.innerHTML += `
+                <div class="result-box info" id="${barId}" style="margin-top:8px;">
+                    <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+                        <strong>${escapeHtml(file.name)}</strong>
+                        <span class="progress-msg" style="font-size:0.85em;color:var(--text-tertiary);">准备中...</span>
+                    </div>
+                    <div style="background:var(--border-color);border-radius:4px;height:6px;overflow:hidden;">
+                        <div class="progress-fill" style="background:var(--primary);height:100%;width:0%;transition:width 0.3s;"></div>
+                    </div>
+                </div>`;
+
             const formData = new FormData();
             formData.append('file', file);
 
             try {
-                const res = await api('POST', '/api/knowledge/import-file', formData);
-                resultDiv.innerHTML += `<div class="result-box ${res.status === 'ok' ? 'success' : 'error'}" style="margin-top: 8px;">
-                    <strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(res.data?.result || res.msg)}
-                </div>`;
+                const resp = await fetch('/api/knowledge/import-file', { method: 'POST', body: formData });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+                const reader = resp.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                const bar = document.getElementById(barId);
+                function processFileChunk() {
+                    reader.read().then(({ done, value }) => {
+                        if (done) return;
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                        if (line.startsWith('event: ')) continue;
+                        if (!line.startsWith('data: ')) continue;
+                        try {
+                            const data = JSON.parse(line.substring(6));
+                            if (data.progress !== undefined) {
+                                window._importProgress[fileKey] = { name: file.name, phase: data.phase, progress: data.progress, message: data.message };
+                                const b = document.getElementById(barId);
+                                if (b && b.isConnected) {
+                                    b.querySelector('.progress-fill').style.width = data.progress + '%';
+                                    b.querySelector('.progress-msg').textContent = data.message || '';
+                                }
+                            } else if (data.message) {
+                                if (data.doc_id) {
+                                    window._importResults.push(data);
+                                    const b = document.getElementById(barId);
+                                    if (b && b.isConnected) {
+                                        b.className = 'result-box success';
+                                        b.innerHTML = `<strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(data.message)}`;
+                                    }
+                                } else {
+                                    const b = document.getElementById(barId);
+                                    if (b && b.isConnected) {
+                                        b.className = 'result-box error';
+                                        b.innerHTML = `<strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(data.message)}`;
+                                    }
+                                }
+                            }
+                        } catch(e) {}
+                    }
+                    processFileChunk();
+                });
+            }
+            processFileChunk();
             } catch (error) {
-                resultDiv.innerHTML += `<div class="result-box error" style="margin-top: 8px;">
-                    <strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(error.message)}
-                </div>`;
+                const bar = document.getElementById(barId);
+                if (bar && bar.isConnected) {
+                    bar.className = 'result-box error';
+                    bar.innerHTML = `<strong>${escapeHtml(file.name)}:</strong> ${escapeHtml(error.message)}`;
+                }
             }
         }
 
         fileList.innerHTML = '';
+        delete window._importProgress;
     },
 
     /**
@@ -693,8 +822,9 @@ const Pages = {
             <div class="item-list">
                 ${items.map(item => `
                     <div class="item-card" style="display: flex; justify-content: space-between; align-items: center;">
-                        <div style="flex: 1; cursor: pointer;" onclick="window._kbShowDetail('${escapeHtml(item.id)}')">
+                        <div style="flex: 1; cursor: pointer; min-width: 0;" onclick="window._kbShowDetail('${escapeHtml(item.id)}')">
                             <div class="item-title">${escapeHtml(item.title)}</div>
+                            ${item.summary ? `<div class="item-summary" style="color:var(--text-tertiary);font-size:0.85em;line-height:1.5;margin-top:4px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${escapeHtml(item.summary)}</div>` : ''}
                             <div class="item-meta">
                                 📂 ${escapeHtml(item.category)}${item.sub_category ? ' > ' + escapeHtml(item.sub_category) : ''} · 🆔 ${escapeHtml(item.id)} · 🕒 ${escapeHtml((item.created_at || '').substring(0, 10))}
                             </div>
@@ -767,6 +897,26 @@ const Pages = {
                             <div>
                                 <label>题目数量</label>
                                 <input type="number" id="batchNum" value="5" min="1" max="10">
+                            </div>
+                        </div>
+                        <div style="margin-bottom:12px;">
+                            <label style="margin-bottom:4px;">题型偏好（可多选，不选则均匀分布）</label>
+                            <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:0.9em;">
+                                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+                                    <input type="checkbox" class="batch-qtype" value="概念辨析"> 概念辨析
+                                </label>
+                                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+                                    <input type="checkbox" class="batch-qtype" value="原理深挖"> 原理深挖
+                                </label>
+                                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+                                    <input type="checkbox" class="batch-qtype" value="工程实践"> 工程实践
+                                </label>
+                                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+                                    <input type="checkbox" class="batch-qtype" value="方案设计"> 方案设计
+                                </label>
+                                <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+                                    <input type="checkbox" class="batch-qtype" value="开放讨论"> 开放讨论
+                                </label>
                             </div>
                         </div>
                         <div style="display:flex;gap:8px;align-items:center;">
@@ -986,11 +1136,17 @@ const Pages = {
                 if (el) el.textContent = `${loadingMsg} (${elapsed}s)`;
             }, 1000);
 
+            // 读取题型偏好
+            const qTypes = [];
+            document.querySelectorAll('.batch-qtype:checked').forEach(cb => qTypes.push(cb.value));
+            const qTypeStr = qTypes.length > 0 ? qTypes.join(',') : '';
+
             const formData = new URLSearchParams();
             formData.append('category', category);
             formData.append('sub_category', subCategory);
             formData.append('num', num);
             formData.append('difficulty', difficulty);
+            formData.append('question_types', qTypeStr);
 
             fetch('/api/interview/generate/stream', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: formData.toString() })
                 .then(response => {
@@ -1088,6 +1244,12 @@ const Pages = {
 
             if (!category) { qArea.innerHTML = '<div class="result-box error">请选择主类</div>'; return; }
 
+            // 激活连续面试模式
+            window._interactiveActive = true;
+            stopBtn.style.display = '';
+            document.getElementById('submitAnswerBtn').textContent = '📝 提交回答（自动出下一题）';
+            document.getElementById('getQuestionBtn').textContent = '🔄 换一题';
+
             let elapsed = 0;
             const timerId = setInterval(() => {
                 elapsed++;
@@ -1138,6 +1300,39 @@ const Pages = {
                 });
         });
 
+        // ── 自动出题状态 ──
+        window._interactiveActive = false;
+        const stopBtn = document.createElement('button');
+        stopBtn.className = 'btn btn-danger btn-sm';
+        stopBtn.textContent = '⏹ 结束面试';
+        stopBtn.style.display = 'none';
+        stopBtn.style.marginLeft = '8px';
+        document.getElementById('submitAnswerBtn').parentNode.appendChild(stopBtn);
+
+        stopBtn.addEventListener('click', () => {
+            window._interactiveActive = false;
+            stopBtn.style.display = 'none';
+            document.getElementById('submitAnswerBtn').textContent = '📝 提交回答';
+            document.getElementById('getQuestionBtn').textContent = '💬 开始面试';
+        });
+
+        function triggerNextQuestion() {
+            if (!window._interactiveActive) return;
+            const qArea = document.getElementById('questionArea');
+            // Show countdown hint
+            const hint = document.createElement('div');
+            hint.style.cssText = 'text-align:center;color:var(--text-tertiary);font-size:0.85em;margin-top:8px;';
+            hint.textContent = '3 秒后自动出下一题...';
+            qArea.appendChild(hint);
+
+            let count = 3;
+            const countId = setInterval(() => {
+                count--;
+                if (count <= 0) { clearInterval(countId); hint.remove(); document.getElementById('getQuestionBtn').click(); }
+                else { hint.textContent = `${count} 秒后自动出下一题...`; }
+            }, 1000);
+        }
+
         // ── 提交评估 SSE ──
         document.getElementById('submitAnswerBtn').addEventListener('click', () => {
             const answer = document.getElementById('answerInput').value.trim();
@@ -1164,7 +1359,14 @@ const Pages = {
                     let buffer = '';
                     function read() {
                         reader.read().then(({ done, value }) => {
-                            if (done) { clearInterval(timerId); return; }
+                            if (done) {
+                                clearInterval(timerId);
+                                // 如果面试进行中，自动出下一题
+                                if (window._interactiveActive) {
+                                    triggerNextQuestion();
+                                }
+                                return;
+                            }
                             buffer += decoder.decode(value, { stream: true });
                             const lines = buffer.split('\n');
                             buffer = lines.pop() || '';
@@ -1890,6 +2092,13 @@ const Pages = {
 
             <div class="card">
                 <div class="card-body">
+                    <div style="margin-bottom:12px;">
+                        <label>筛选分类</label>
+                        <select id="recordsCategoryFilter" style="max-width:300px;">
+                            <option value="">全部分类</option>
+                            ${[...new Set(records.map(r => r.category || ''))].filter(Boolean).sort().map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')}
+                        </select>
+                    </div>
                     <div class="table-container">
                         <table>
                             <thead>
@@ -1934,6 +2143,31 @@ const Pages = {
     },
 
     initRecordsPage() {
+        // 分类筛选
+        const filterSelect = document.getElementById('recordsCategoryFilter');
+        if (filterSelect) {
+            filterSelect.addEventListener('change', () => {
+                const cat = filterSelect.value;
+                const tbody = document.querySelector('#contentArea table tbody');
+                if (!tbody) return;
+                const rows = tbody.querySelectorAll('tr');
+                let visibleIdx = 0;
+                rows.forEach(row => {
+                    const catCell = row.querySelector('td:last-child');
+                    if (!catCell) return;
+                    const rowCat = catCell.textContent.trim();
+                    if (!cat || rowCat === cat) {
+                        row.style.display = '';
+                        visibleIdx++;
+                        const numCell = row.querySelector('td:first-child');
+                        if (numCell) numCell.textContent = visibleIdx;
+                    } else {
+                        row.style.display = 'none';
+                    }
+                });
+            });
+        }
+
         // 导出
         document.getElementById('exportBtn').addEventListener('click', async () => {
             const resultDiv = document.getElementById('recordsActionResult');

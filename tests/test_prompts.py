@@ -167,7 +167,7 @@ class TestAllTemplatesRenderable:
                 "depth": "basic", "question_types": "Q1, Q2",
                 "expected_detail": "detail", "context": "ctx", "num_questions": 3},
             "interview_single": {"category": "ML", "difficulty": "中等",
-                "depth": "basic", "context": "ctx"},
+                "depth": "basic", "context": "ctx", "previous_questions": "无"},
             "interview_followup": {"last_question": "What is RAG?",
                 "last_examination_points": "concept", "previous_answer": "RAG is..."},
             "interview_evaluate": {"last_question": "Q", "last_examination_points": "pts",
@@ -177,6 +177,9 @@ class TestAllTemplatesRenderable:
                 "user_input": "hello"},
             "tool_decide": {"tools_desc": "tools", "user_input": "input"},
             "tool_response": {"user_input": "input", "tool_info": "info"},
+            "project_resume": {"project_analysis": "test project", "user_requirements": "无特殊要求"},
+            "project_interview": {"resume_description": "test resume", "project_analysis": "test project",
+                "question_count": "3", "difficulty": "中等"},
         }
         for name, vars_ in test_inputs.items():
             result = prompt_mgr.render(name, **vars_)

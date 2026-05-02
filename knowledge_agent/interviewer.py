@@ -435,7 +435,7 @@ class Interviewer:
 
     def interactive_interview_structured(self, category: str, sub_category: str = "",
                                           difficulty: str = "中等") -> tuple:
-        """交互式出题（结构化）"""
+        """交互式出题（结构化），支持多轮面试"""
         knowledge_texts, source_titles = self._get_knowledge_with_sources(category, sub_category)
         if not knowledge_texts:
             return {}, []
@@ -443,11 +443,22 @@ class Interviewer:
         context = self._build_knowledge_context(knowledge_texts[:3])
         difficulty_config = self.DIFFICULTY_LEVELS.get(difficulty, self.DIFFICULTY_LEVELS["中等"])
 
+        # 构建已出题目摘要
+        prev_str = "（面试刚开始，这是第 1 题）"
+        if self.history:
+            prev_lines = []
+            for i, hq in enumerate(self.history, 1):
+                q_text = hq.get("question", "")[:100]
+                prev_lines.append(f"第{i}题: {q_text}")
+            prev_str = "\n".join(prev_lines)
+            prev_str += f"\n\n已出{len(self.history)}题，请按出题策略推进深度。"
+
         prompt = self.prompt_mgr.render("interview_single",
             category=f"{category} > {sub_category}" if sub_category else category,
             difficulty=difficulty,
             depth=difficulty_config['depth'],
-            context=context)
+            context=context,
+            previous_questions=prev_str)
 
         sources_str = "\n".join(f"- {t}" for t in source_titles[:5])
         prompt += f"\n\n## 参考来源\n{sources_str}\n\n**重要**：参考答案中需标注参考来源。\n只输出 JSON。"
@@ -467,7 +478,8 @@ class Interviewer:
                                    difficulty: str = "中等",
                                    knowledge_texts: list = None,
                                    source_titles: list = None,
-                                   previous_questions: list = None) -> dict:
+                                   previous_questions: list = None,
+                                   question_types: str = "") -> dict:
         """逐题生成 — 每次只让 LLM 生成一道面试题
 
         用于 SSE 流式场景：循环调用此方法，每生成一道立刻推送。
@@ -516,6 +528,13 @@ class Interviewer:
 
         # 注入已生成题目（模板用 {{previous_questions}} 占位）
         prompt = prompt.replace("{previous_questions}", prev_str)
+
+        # 注入用户题型偏好
+        if question_types and question_types.strip():
+            types_list = [t.strip() for t in question_types.split(",") if t.strip()]
+            if types_list:
+                types_str = "、".join(types_list)
+                prompt += f"\n\n## ⚠️ 用户指定的题型偏好\n用户希望生成以下类型的面试题：{types_str}。请**只出这些类型**的题目，不要出其他类型。"
 
         try:
             resp = self._invoke_llm(prompt)
@@ -576,18 +595,20 @@ class Interviewer:
                 parts.append(f'<li>{f}</li>')
             parts.append('</ul></details>')
 
+        # 知识来源（可见区域，不折叠）
+        if source_titles:
+            parts.append('<div style="margin-bottom:12px;padding:8px 12px;background:var(--bg);border-radius:8px;font-size:0.9em;display:flex;align-items:flex-start;gap:6px">')
+            parts.append('<span style="flex-shrink:0;">📄</span>')
+            parts.append('<span><strong>参考知识：</strong>')
+            parts.append('、'.join(source_titles[:5]))
+            parts.append('</span></div>')
+
         # 参考答案（默认隐藏）
         parts.append('<details style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:600;color:var(--primary)">✅ 参考答案（点击展开）</summary>')
         for level, label in [("excellent", "优秀"), ("good", "良好"), ("pass", "合格")]:
             if ref.get(level):
                 parts.append(f'<div style="margin-top:12px"><strong>【{label}】</strong></div>')
                 parts.append(f'<div style="white-space:pre-wrap;line-height:1.7;margin-top:4px">{ref[level]}</div>')
-        # 参考来源
-        if source_titles:
-            parts.append('<div style="margin-top:16px;padding:8px 12px;background:var(--bg);border-radius:8px;font-size:0.9em">')
-            parts.append('<strong>📄 参考来源：</strong>')
-            parts.append('、'.join(source_titles[:5]))
-            parts.append('</div>')
         parts.append('</details>')
 
         # 评分维度

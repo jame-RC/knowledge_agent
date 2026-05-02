@@ -217,7 +217,7 @@ class KnowledgeBase:
             (main_category, sub_category)
         """
         hierarchy_text = self.config.build_category_hierarchy_text()
-        text_sample = text[:3000]
+        text_sample = text[:8000]
 
         prompt = self.prompt_mgr.render("classify",
             category_hierarchy_text=hierarchy_text,
@@ -289,11 +289,11 @@ class KnowledgeBase:
         categories_str = ", ".join(self.config.main_categories)
     def _summarize(self, text: str) -> str:
         """用 LLM 生成摘要 - 优化版"""
-        text_sample = text[:4000]
-        
+        text_sample = text[:8000]
+
         prompt = self.prompt_mgr.render("summarize",
             text_sample=text_sample)
-        
+
         try:
             resp = self._invoke_llm(prompt)
             # 提取摘要部分
@@ -303,10 +303,10 @@ class KnowledgeBase:
                 for sep in ["\n关键词：", "\n\n", "关键词："]:
                     if sep in summary:
                         summary = summary.split(sep)[0].strip()
-                return summary[:300]
+                return summary[:500]
             else:
                 # 直接返回，但限制长度
-                return resp.strip()[:300]
+                return resp.strip()[:500]
         except Exception as e:
             print(f"  [WARN] 摘要生成失败: {e}")
             return "（摘要生成失败）"
@@ -459,7 +459,7 @@ class KnowledgeBase:
                     "title": doc.get("title", ""),
                     "category": doc.get("category", parts[0] if len(parts) > 0 else ""),
                     "sub_category": doc.get("sub_category", parts[1] if len(parts) > 1 else ""),
-                    "summary": doc.get("summary", "")[:80],
+                    "summary": doc.get("summary", ""),
                     "created_at": doc.get("created_at", ""),
                 })
             except Exception:

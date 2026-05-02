@@ -61,7 +61,7 @@ class WebLoader:
         if len(text) > 50000:
             if progress_callback:
                 progress_callback(2, 3, "内容过长已截取")
-            text = text[:50000]
+            text = text[:100000]
 
         page_title = title or url
         return self.kb.import_text(text, page_title,
@@ -83,7 +83,7 @@ class WebLoader:
             return f"❌ 未能从 {url} 提取到内容"
 
         if len(combined) > 50000:
-            combined = combined[:50000]
+            combined = combined[:100000]
 
         if progress_callback:
             progress_callback(2, 3, f"已抓取全部章节，正在导入...")
