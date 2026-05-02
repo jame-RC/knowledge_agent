@@ -1399,3 +1399,32 @@ tr:last-child td {
         height: calc(100vh - 180px);
     }
 }
+
+/* ── 项目拷打：上传区 ── */
+.upload-zone {
+    border: 2px dashed var(--border-color);
+    border-radius: var(--radius-lg);
+    padding: 40px 20px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.2s, background 0.2s;
+    background: var(--bg);
+}
+.upload-zone:hover,
+.upload-zone-drag {
+    border-color: var(--primary);
+    background: var(--primary-light);
+}
+.upload-zone-icon {
+    font-size: 48px;
+    margin-bottom: 12px;
+}
+.upload-zone-text {
+    font-size: 1.05em;
+    color: var(--text-primary);
+    margin-bottom: 6px;
+}
+.upload-zone-hint {
+    font-size: 0.85em;
+    color: var(--text-tertiary);
+}

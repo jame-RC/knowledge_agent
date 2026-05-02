@@ -12,6 +12,7 @@ from .observability import AgentLogger, MetricsCollector, ObservableAgent, Healt
 from .agent_orchestrator import AgentOrchestrator, MultiAgentCollaboration
 from .hybrid_search import HybridSearchEngine, BM25Scorer, RRF, Reranker
 from .prompts import PromptManager, PromptTemplate, default_manager
+from .project_analyzer import ProjectAnalyzer
 
 __version__ = "2.3.0"
 
@@ -43,4 +44,5 @@ __all__ = [
     "Reranker",
     "PromptManager",
     "PromptTemplate",
+    "ProjectAnalyzer",
 ]

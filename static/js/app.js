@@ -737,6 +737,7 @@ const Pages = {
                     <div class="tabs">
                         <button class="tab active" data-tab="batch">📋 批量出题</button>
                         <button class="tab" data-tab="interactive">💬 交互模式</button>
+                        <button class="tab" data-tab="project-grilling">🔥 项目拷打</button>
                     </div>
 
                     <!-- 批量出题 -->
@@ -812,6 +813,56 @@ const Pages = {
                         </div>
                         <button class="btn btn-primary" id="submitAnswerBtn">📝 提交回答</button>
                         <div id="evaluationResult"></div>
+                    </div>
+
+                    <!-- 项目拷打 -->
+                    <div class="tab-content" id="tab-project-grilling">
+                        <p style="color:var(--text-secondary);margin-bottom:16px;">
+                            上传项目文件夹或输入 GitHub 仓库地址，AI 将分析项目并生成简历描述和面试提问。
+                        </p>
+
+                        <div style="display:flex;gap:8px;margin-bottom:16px;">
+                            <button class="btn btn-secondary btn-sm project-source-btn active" data-source="folder">📁 上传文件夹</button>
+                            <button class="btn btn-secondary btn-sm project-source-btn" data-source="github">🌐 GitHub 仓库</button>
+                        </div>
+
+                        <div id="project-folder-section">
+                            <div class="upload-zone" id="projectUploadZone">
+                                <div class="upload-zone-icon">📁</div>
+                                <div class="upload-zone-text"><strong>点击选择</strong> 或拖拽整个项目文件夹到此区域</div>
+                                <div class="upload-zone-hint">支持任意项目类型 · 自动识别技术栈</div>
+                            </div>
+                            <input type="file" id="projectFolderInput" style="display:none;" webkitdirectory multiple>
+                            <div id="projectFileList"></div>
+                        </div>
+
+                        <div id="project-github-section" style="display:none;">
+                            <div class="form-row">
+                                <div style="flex:1;">
+                                    <label>GitHub 仓库地址</label>
+                                    <input type="url" id="projectGithubUrl" placeholder="https://github.com/username/repository">
+                                </div>
+                                <div style="flex:0 0 auto;align-self:flex-end;">
+                                    <button class="btn btn-primary" id="projectAnalyzeGithubBtn">🔍 分析仓库</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="projectAnalysisResult"></div>
+
+                        <div id="projectActions" style="display:none;margin-top:16px;">
+                            <div style="margin-bottom:12px;">
+                                <label>生成偏好（可选）</label>
+                                <input type="text" id="projectResumeRequirements" placeholder="如：突出性能优化、面向金融行业、强调团队协作...">
+                            </div>
+                            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                                <button class="btn btn-primary btn-lg" id="projectGenerateResumeBtn">📝 生成简历描述</button>
+                                <button class="btn btn-primary btn-lg" id="projectGenerateInterviewBtn">🎯 生成面试提问</button>
+                                <button class="btn btn-secondary btn-sm" id="projectClearBtn" style="display:none;">🗑️ 清空</button>
+                            </div>
+                        </div>
+
+                        <div id="projectGenResult"></div>
                     </div>
                 </div>
             </div>
@@ -1135,6 +1186,356 @@ const Pages = {
                     clearInterval(timerId);
                     evalDiv.innerHTML = `<div class="result-box error">评估失败: ${escapeHtml(err.message)}</div>`;
                 });
+        });
+
+        this.initProjectGrilling();
+    },
+
+    initProjectGrilling() {
+        // ── 源切换 ──
+        document.querySelectorAll('.project-source-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                document.querySelectorAll('.project-source-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                document.getElementById('project-folder-section').style.display = btn.dataset.source === 'folder' ? '' : 'none';
+                document.getElementById('project-github-section').style.display = btn.dataset.source === 'github' ? '' : 'none';
+            });
+        });
+
+        // ── 文件夹上传 ──
+        const uploadZone = document.getElementById('projectUploadZone');
+        const folderInput = document.getElementById('projectFolderInput');
+        const fileList = document.getElementById('projectFileList');
+
+        uploadZone.addEventListener('click', () => folderInput.click());
+
+        uploadZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            uploadZone.classList.add('upload-zone-drag');
+        });
+        uploadZone.addEventListener('dragleave', () => {
+            uploadZone.classList.remove('upload-zone-drag');
+        });
+        uploadZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            uploadZone.classList.remove('upload-zone-drag');
+            const items = e.dataTransfer.items;
+            if (items) {
+                const files = [];
+                const paths = [];
+                const promises = [];
+                for (let i = 0; i < items.length; i++) {
+                    promises.push(traverseFileTree(items[i].webkitGetAsEntry(), '', files, paths));
+                }
+                Promise.all(promises).then(() => {
+                    handleProjectFiles(files, paths);
+                });
+            }
+        });
+
+        folderInput.addEventListener('change', () => {
+            const files = Array.from(folderInput.files);
+            const paths = files.map(f => ({ name: f.name, path: f.webkitRelativePath || f.name }));
+            fileList.innerHTML = `<div style="margin-top:8px;color:var(--text-secondary);font-size:0.9em;">已选择 ${files.length} 个文件</div>`;
+            handleProjectFiles(files, paths);
+        });
+
+        async function traverseFileTree(entry, prefix, files, paths) {
+            if (entry.isFile) {
+                const file = await getFile(entry);
+                files.push(file);
+                paths.push({ name: entry.name, path: prefix + entry.name });
+            } else if (entry.isDirectory) {
+                const reader = entry.createReader();
+                const entries = await readAllEntries(reader);
+                for (const e of entries) {
+                    await traverseFileTree(e, prefix + entry.name + '/', files, paths);
+                }
+            }
+        }
+
+        function getFile(entry) {
+            return new Promise((resolve) => entry.file(resolve));
+        }
+
+        function readAllEntries(reader) {
+            return new Promise((resolve) => {
+                const all = [];
+                function readBatch() {
+                    reader.readEntries((entries) => {
+                        if (entries.length === 0) resolve(all);
+                        else { all.push(...entries); readBatch(); }
+                    });
+                }
+                readBatch();
+            });
+        }
+
+        async function handleProjectFiles(files, paths) {
+            const resultDiv = document.getElementById('projectAnalysisResult');
+            resultDiv.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span> 正在分析项目...</div>';
+
+            const formData = new FormData();
+            for (const f of files) formData.append('files', f);
+            formData.append('paths', JSON.stringify(paths));
+
+            try {
+                const resp = await fetch('/api/project/analyze-folder', { method: 'POST', body: formData });
+                const data = await resp.json();
+                if (data.status === 'ok') {
+                    window._currentProjectId = data.data.project_id;
+                    showAnalysisResult(data.data);
+                } else {
+                    resultDiv.innerHTML = `<div class="result-box error">${escapeHtml(data.msg)}</div>`;
+                }
+            } catch (e) {
+                resultDiv.innerHTML = `<div class="result-box error">分析失败: ${escapeHtml(e.message)}</div>`;
+            }
+        }
+
+        // ── GitHub 分析 ──
+        document.getElementById('projectAnalyzeGithubBtn').addEventListener('click', async () => {
+            const url = document.getElementById('projectGithubUrl').value.trim();
+            const resultDiv = document.getElementById('projectAnalysisResult');
+            if (!url) { resultDiv.innerHTML = '<div class="result-box error">请输入 GitHub 仓库地址</div>'; return; }
+
+            resultDiv.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span> 正在分析 GitHub 仓库...</div>';
+            try {
+                const resp = await api('POST', '/api/project/analyze-github', { github_url: url });
+                if (resp.status === 'ok') {
+                    window._currentProjectId = resp.data.project_id;
+                    showAnalysisResult(resp.data);
+                } else {
+                    resultDiv.innerHTML = `<div class="result-box error">${escapeHtml(resp.msg)}</div>`;
+                }
+            } catch (e) {
+                resultDiv.innerHTML = `<div class="result-box error">分析失败: ${escapeHtml(e.message)}</div>`;
+            }
+        });
+
+        // ── 显示分析结果 ──
+        function showAnalysisResult(data) {
+            const div = document.getElementById('projectAnalysisResult');
+            let html = '<div class="result-box success" style="margin-bottom:12px;">';
+            html += `<strong>✅ ${escapeHtml(data.project_name || '项目')} 分析完成</strong>`;
+            html += `<span style="margin-left:12px;font-size:0.9em;">${data.total_files || 0} 个文件</span>`;
+            if (data.tech_stack && data.tech_stack.length > 0) {
+                html += '<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">';
+                for (const t of data.tech_stack) {
+                    html += `<span class="tag tag-primary">${escapeHtml(t)}</span>`;
+                }
+                html += '</div>';
+            }
+            html += '</div>';
+            div.innerHTML = html;
+            document.getElementById('projectActions').style.display = '';
+        }
+
+        // ── 生成简历描述 (SSE) ──
+        document.getElementById('projectGenerateResumeBtn').addEventListener('click', () => {
+            const resultDiv = document.getElementById('projectGenResult');
+            const pid = window._currentProjectId;
+            if (!pid) { resultDiv.innerHTML = '<div class="result-box error">请先分析项目</div>'; return; }
+
+            const reqInput = document.getElementById('projectResumeRequirements');
+            const requirements = reqInput ? reqInput.value.trim() : '';
+
+            let fullText = '';
+            resultDiv.innerHTML = '<div class="stream-loader result-box info"><span class="spinner-sm"></span><span class="loading-text">正在生成简历描述...</span></div>';
+
+            fetch('/api/project/generate-resume', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ project_id: pid, requirements: requirements })
+            }).then(response => {
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                function process() {
+                    reader.read().then(({ done, value }) => {
+                        if (done) return;
+                        buffer += decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
+                        for (const line of lines) {
+                            if (line.startsWith('event: ')) continue;
+                            if (line.startsWith('data: ')) {
+                                try {
+                                    const data = JSON.parse(line.substring(6));
+                                    if (data.token) {
+                                        fullText += data.token;
+                                        resultDiv.innerHTML = `<div class="result-box info" style="white-space:pre-wrap;line-height:1.7;">${escapeHtml(fullText)}</div>`;
+                                    } else if (data.structured) {
+                                        const s = data.structured;
+                                        // 存储简历文本供面试题生成使用
+                                        window._projectResumeText = s.description || fullText;
+                                        let html = '<div class="interview-card" style="padding:20px;">';
+                                        html += `<h3 style="margin-bottom:8px;">📝 ${escapeHtml(s.project_name || '')}</h3>`;
+                                        html += `<p style="color:var(--text-secondary);margin-bottom:16px;">${escapeHtml(s.one_liner || '')}</p>`;
+                                        html += `<div style="white-space:pre-wrap;line-height:1.7;margin-bottom:16px;">${escapeHtml(s.description || fullText)}</div>`;
+                                        if (s.tech_highlights && s.tech_highlights.length > 0) {
+                                            html += '<div style="margin-bottom:12px;"><strong>🔧 技术亮点</strong></div>';
+                                            html += '<ul>';
+                                            for (const h of s.tech_highlights) html += `<li>${escapeHtml(h)}</li>`;
+                                            html += '</ul>';
+                                        }
+                                        if (s.quantified_impacts && s.quantified_impacts.length > 0) {
+                                            html += '<div style="margin-bottom:12px;"><strong>📊 项目成果</strong></div>';
+                                            html += '<ul>';
+                                            for (const imp of s.quantified_impacts) html += `<li>${escapeHtml(imp)}</li>`;
+                                            html += '</ul>';
+                                        }
+                                        if (s.keywords && s.keywords.length > 0) {
+                                            html += '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;">';
+                                            for (const kw of s.keywords) html += `<span class="tag tag-primary">${escapeHtml(kw)}</span>`;
+                                            html += '</div>';
+                                        }
+                                        html += '</div>';
+                                        resultDiv.innerHTML = html;
+                                    } else if (data.status === 'done' && !data.structured) {
+                                        resultDiv.innerHTML = `<div class="result-box info" style="white-space:pre-wrap;line-height:1.7;">${escapeHtml(fullText)}</div>`;
+                                    }
+                                } catch(e) {}
+                            }
+                        }
+                        process();
+                    });
+                }
+                process();
+            }).catch(err => {
+                resultDiv.innerHTML = `<div class="result-box error">生成失败: ${escapeHtml(err.message)}</div>`;
+            });
+        });
+
+        // ── 生成面试提问 (SSE 逐题推送) ──
+        document.getElementById('projectGenerateInterviewBtn').addEventListener('click', () => {
+            const resultDiv = document.getElementById('projectGenResult');
+            const pid = window._currentProjectId;
+            if (!pid) { resultDiv.innerHTML = '<div class="result-box error">请先分析项目</div>'; return; }
+
+            const resumeText = window._projectResumeText;
+            if (!resumeText) {
+                resultDiv.innerHTML = '<div class="result-box error">请先生成简历描述，再生成面试提问</div>';
+                return;
+            }
+
+            if (!window._projectCards) window._projectCards = [];
+            if (!window._projectCardData) window._projectCardData = {};
+            const existingCount = window._projectCards.length;
+            const startIndex = existingCount + 1;
+
+            window._projectGenerating = true;
+            window._projectLoadingMsg = '正在生成面试题...';
+
+            let elapsed = 0;
+            let loadingMsg = '正在生成面试题...';
+
+            resultDiv.insertAdjacentHTML('afterbegin', '<div class="stream-loader result-box info"><span class="spinner-sm"></span><span class="loading-text">正在生成面试题... (0s)</span></div>');
+
+            const timerId = setInterval(() => {
+                elapsed++;
+                const div = document.getElementById('projectGenResult');
+                if (!div || !div.isConnected) return;
+                const el = div.querySelector('.loading-text');
+                if (el) el.textContent = `${loadingMsg} (${elapsed}s)`;
+            }, 1000);
+
+            fetch('/api/project/generate-interview', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ project_id: pid, resume_text: resumeText, num: '5', difficulty: '中等' })
+            }).then(response => {
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+                let cardCount = 0;
+
+                function processChunk() {
+                    reader.read().then(({ done, value }) => {
+                        if (done) {
+                            clearInterval(timerId);
+                            window._projectGenerating = false;
+                            const div = document.getElementById('projectGenResult');
+                            if (div && div.isConnected) {
+                                const loader = div.querySelector('.stream-loader');
+                                if (loader) loader.remove();
+                            }
+                            const clearBtn = document.getElementById('projectClearBtn');
+                            if (clearBtn) clearBtn.style.display = '';
+                            return;
+                        }
+                        buffer += decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
+                        for (const line of lines) {
+                            if (line.startsWith('event: ')) continue;
+                            if (line.startsWith('data: ')) {
+                                try {
+                                    const data = JSON.parse(line.substring(6));
+                                    if (data.html) {
+                                        const cardIdx = startIndex + cardCount;
+                                        let cardHtml = data.html;
+                                        cardHtml = cardHtml.replace(/第\d+题/, `第${cardIdx}题`);
+
+                                        if (data.question) {
+                                            window._projectCardData[cardIdx] = data.question;
+                                        }
+
+                                        const div = document.getElementById('projectGenResult');
+                                        if (div && div.isConnected) {
+                                            const loader = div.querySelector('.stream-loader');
+                                            if (loader) {
+                                                loader.insertAdjacentHTML('afterend', cardHtml);
+                                            } else {
+                                                div.insertAdjacentHTML('afterbegin', cardHtml);
+                                            }
+                                        }
+                                        window._projectCards.unshift(cardHtml);
+                                        cardCount++;
+                                    } else if (data.message) {
+                                        loadingMsg = data.message;
+                                        window._projectLoadingMsg = data.message;
+                                        elapsed = 0;
+                                    }
+                                } catch(e) {}
+                            }
+                        }
+                        processChunk();
+                    });
+                }
+                processChunk();
+            }).catch(err => {
+                clearInterval(timerId);
+                window._projectGenerating = false;
+                resultDiv.innerHTML = `<div class="result-box error">生成失败: ${escapeHtml(err.message)}</div>`;
+            });
+        });
+
+        // ── 恢复之前生成的项目卡片 ──
+        function restoreProjectCards() {
+            const div = document.getElementById('projectGenResult');
+            if (!div) return;
+            if (window._projectGenerating) {
+                div.innerHTML = `<div class="stream-loader result-box info"><span class="spinner-sm"></span><span class="loading-text">${window._projectLoadingMsg || '正在生成面试题...'}</span></div>`;
+                if (window._projectCards && window._projectCards.length > 0) {
+                    div.innerHTML += window._projectCards.join('');
+                }
+                document.getElementById('projectClearBtn').style.display = '';
+            } else if (window._projectCards && window._projectCards.length > 0) {
+                div.innerHTML = window._projectCards.join('');
+                document.getElementById('projectClearBtn').style.display = '';
+            }
+        }
+        restoreProjectCards();
+
+        // ── 清空按钮 ──
+        document.getElementById('projectClearBtn').addEventListener('click', () => {
+            window._projectCards = [];
+            window._projectCardData = {};
+            window._projectGenerating = false;
+            document.getElementById('projectGenResult').innerHTML = '';
+            document.getElementById('projectClearBtn').style.display = 'none';
         });
     },
 

@@ -41,6 +41,8 @@ from knowledge_agent import (
     AgentOrchestrator,
     # 混合检索
     HybridSearchEngine,
+    # 项目分析
+    ProjectAnalyzer,
 )
 
 # 路径配置
@@ -69,6 +71,8 @@ metrics: MetricsCollector = None
 orchestrator: AgentOrchestrator = None
 health_checker: HealthChecker = None
 hybrid_search: HybridSearchEngine = None
+project_analyzer: ProjectAnalyzer = None
+_project_sessions: dict[str, dict] = {}
 
 
 @asynccontextmanager
@@ -781,6 +785,315 @@ def add_interview_record(
         category=f"{category} > {sub_category}" if sub_category else category
     )
     return _ok({"id": note_id})
+
+
+# ────────────────── Project Grilling ──────────────────
+
+def _parse_json_response(text: str):
+    """解析 LLM 返回的 JSON，处理 markdown 代码块包裹"""
+    try:
+        data = json.loads(text)
+        return [data] if isinstance(data, dict) else data
+    except json.JSONDecodeError:
+        pass
+    cleaned = __import__("re").sub(r'```(?:json)?\s*|\s*```', '', str(text)).strip()
+    if cleaned:
+        try:
+            data = json.loads(cleaned)
+            return [data] if isinstance(data, dict) else data
+        except json.JSONDecodeError:
+            pass
+    m = __import__("re").search(r'\[[\s\S]*\]', str(text))
+    if m:
+        try:
+            return json.loads(m.group())
+        except json.JSONDecodeError:
+            pass
+    return []
+
+
+def _format_project_question_card(q: dict) -> str:
+    """生成项目面试题的 HTML 卡片"""
+    idx = q.get("index", 1)
+    q_type = q.get("question_type", "")
+    difficulty = q.get("difficulty", "")
+    question_text = q.get("question", "")
+    exam_points = q.get("examination_points", [])
+    follow_ups = q.get("follow_up_questions", [])
+    ref = q.get("reference_answer", {})
+    tags = q.get("tags", [])
+
+    diff_colors = {"简单": "#4caf50", "中等": "#ff9800", "困难": "#f44336"}
+    diff_color = diff_colors.get(difficulty, "#999")
+
+    parts = [
+        f'<div class="interview-card" style="background:var(--surface);border-radius:12px;padding:20px;margin-bottom:16px;box-shadow:var(--shadow-sm)">',
+        f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">',
+        f'<span style="font-weight:700;font-size:1.1em">第{idx}题</span>',
+        f'<div style="display:flex;gap:8px">',
+        f'<span style="background:{diff_color};color:#fff;padding:2px 10px;border-radius:12px;font-size:0.85em">{difficulty}</span>',
+    ]
+    if q_type:
+        parts.append(f'<span style="background:var(--bg);padding:2px 10px;border-radius:12px;font-size:0.85em">{q_type}</span>')
+    parts.append('</div></div>')
+
+    # 题干
+    parts.append(f'<div style="font-size:1.05em;line-height:1.7;margin-bottom:16px">{question_text}</div>')
+
+    # 标签
+    if tags:
+        parts.append('<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">')
+        for t in tags:
+            parts.append(f'<span style="background:var(--primary-light);color:var(--primary);padding:2px 8px;border-radius:8px;font-size:0.8em">{t}</span>')
+        parts.append('</div>')
+
+    # 考察点
+    if exam_points:
+        parts.append('<details style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:600">🔍 考察点</summary>')
+        parts.append('<ul style="margin-top:8px">')
+        for p in exam_points:
+            parts.append(f'<li>{p}</li>')
+        parts.append('</ul></details>')
+
+    # 追问
+    if follow_ups:
+        parts.append('<details style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:600">💡 追问问题</summary>')
+        parts.append('<ul style="margin-top:8px">')
+        for f in follow_ups:
+            parts.append(f'<li>{f}</li>')
+        parts.append('</ul></details>')
+
+    # 参考答案
+    parts.append('<details style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:600;color:var(--primary)">✅ 参考答案（点击展开）</summary>')
+    for level, label in [("excellent", "优秀"), ("good", "良好"), ("pass", "合格")]:
+        if ref.get(level):
+            parts.append(f'<div style="margin-top:12px"><strong>【{label}】</strong></div>')
+            parts.append(f'<div style="white-space:pre-wrap;line-height:1.7;margin-top:4px">{ref[level]}</div>')
+    parts.append('</details>')
+
+    # 加入记录按钮
+    safe_q = question_text.replace("'", "\\'").replace("\n", "\\n")[:200]
+    best_ans = ref.get("excellent") or ref.get("good") or ref.get("pass") or ""
+    safe_ans = best_ans.replace("'", "\\'").replace("\n", "\\n")[:500]
+    parts.append(f'''<div style="margin-top:16px;text-align:right">
+        <button class="btn btn-sm" onclick="window._saveRecord('{safe_q}','{safe_ans}','{q.get("category","")}','','{q_type}','{difficulty}','{",".join(tags[:3])}')">📋 加入记录</button>
+    </div>''')
+
+    parts.append('</div>')
+    return "\n".join(parts)
+
+
+@app.post("/api/project/analyze-folder")
+async def project_analyze_folder(
+    files: list[UploadFile] = File(...),
+    paths: str = Form("")
+):
+    """接收文件夹上传，分析项目结构"""
+    global project_analyzer
+    if project_analyzer is None:
+        project_analyzer = ProjectAnalyzer(config)
+
+    if not files:
+        return _err("请选择文件夹")
+
+    try:
+        path_list = json.loads(paths or "[]")
+    except json.JSONDecodeError:
+        path_list = [{"name": f.filename, "path": f.filename} for f in files]
+
+    if not path_list:
+        return _err("无法解析文件路径")
+
+    try:
+        project_dir = project_analyzer.reconstruct_from_upload(files, path_list)
+        analysis = project_analyzer.analyze_directory(project_dir)
+        prompt_text = project_analyzer.format_for_prompt(analysis)
+        project_id = hashlib.md5(str(project_dir).encode()).hexdigest()[:12]
+        _project_sessions[project_id] = {
+            "analysis": analysis,
+            "prompt_text": prompt_text,
+            "project_name": analysis.get("project_name", ""),
+        }
+        return _ok({
+            "project_id": project_id,
+            "analysis": analysis,
+            "prompt_text": prompt_text,
+            "project_name": analysis.get("project_name", ""),
+            "tech_stack": analysis.get("tech_stack", []),
+            "total_files": analysis.get("total_files", 0),
+        })
+    except Exception as e:
+        logger.error(f"Project folder analysis error: {e}", exc_info=True)
+        return _err(f"分析项目失败: {str(e)}")
+
+
+@app.post("/api/project/analyze-github")
+async def project_analyze_github(github_url: str = Form("")):
+    """输入 GitHub URL，clone 并分析项目"""
+    global project_analyzer
+    if project_analyzer is None:
+        project_analyzer = ProjectAnalyzer(config)
+
+    if not github_url.strip():
+        return _err("请输入 GitHub 仓库地址")
+
+    if "github.com" not in github_url:
+        return _err("目前仅支持 GitHub 仓库")
+
+    try:
+        analysis = project_analyzer.analyze_github(github_url.strip())
+        prompt_text = project_analyzer.format_for_prompt(analysis)
+        project_id = hashlib.md5(github_url.strip().encode()).hexdigest()[:12]
+        _project_sessions[project_id] = {
+            "analysis": analysis,
+            "prompt_text": prompt_text,
+            "project_name": analysis.get("project_name", ""),
+        }
+        return _ok({
+            "project_id": project_id,
+            "analysis": analysis,
+            "prompt_text": prompt_text,
+            "project_name": analysis.get("project_name", ""),
+            "tech_stack": analysis.get("tech_stack", []),
+            "total_files": analysis.get("total_files", 0),
+        })
+    except Exception as e:
+        logger.error(f"GitHub analysis error: {e}", exc_info=True)
+        return _err(f"分析 GitHub 仓库失败: {str(e)}")
+
+
+@app.post("/api/project/generate-resume")
+async def project_generate_resume(
+    project_id: str = Form(""),
+    requirements: str = Form("")
+):
+    """SSE 流式生成简历风格的项目描述
+
+    requirements: 用户自定义的生成偏好（如"突出性能优化""面向金融行业"）
+    """
+    if project_id not in _project_sessions:
+        return _err("项目会话不存在，请先分析项目")
+
+    session = _project_sessions[project_id]
+
+    user_req = requirements.strip()
+    if not user_req:
+        user_req = "无特殊要求，按通用标准生成即可。"
+
+    async def generate():
+        try:
+            yield _sse_event("thinking", {"message": "正在生成简历描述..."})
+            await asyncio.sleep(0)
+
+            from knowledge_agent.prompts import default_manager as pm
+            prompt = pm.render("project_resume",
+                project_analysis=session["prompt_text"],
+                user_requirements=user_req)
+
+            messages = [{"role": "user", "content": prompt}]
+
+            full_text = ""
+            yield _sse_event("resume_start", {"status": "started"})
+            async for chunk in llm.astream_invoke(messages):
+                full_text += chunk
+                yield _sse_event("resume_chunk", {"token": chunk})
+
+            # 尝试解析结构化 JSON
+            structured = None
+            try:
+                parsed = _parse_json_response(full_text)
+                if parsed:
+                    structured = parsed[0] if isinstance(parsed, list) else parsed
+            except Exception:
+                pass
+
+            yield _sse_event("resume_done", {
+                "content": full_text,
+                "structured": structured,
+                "status": "done"
+            })
+        except Exception as e:
+            yield _sse_event("error", {"message": str(e)})
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive",
+                 "X-Accel-Buffering": "no"}
+    )
+
+
+@app.post("/api/project/generate-interview")
+async def project_generate_interview(
+    project_id: str = Form(""),
+    resume_text: str = Form(""),
+    num: int = Form(5),
+    difficulty: str = Form("中等")
+):
+    """SSE 流式生成项目面试提问 — 逐题推送卡片
+
+    面试官视角只看简历描述(resume_text)，参考答案基于完整项目信息。
+    """
+    if project_id not in _project_sessions:
+        return _err("项目会话不存在，请先分析项目")
+
+    if not resume_text.strip():
+        return _err("请先生成简历描述")
+
+    session = _project_sessions[project_id]
+
+    async def generate():
+        try:
+            yield _sse_event("thinking", {"message": "正在准备项目面试题..."})
+            await asyncio.sleep(0)
+
+            from knowledge_agent.prompts import default_manager as pm
+            prompt = pm.render("project_interview",
+                resume_description=resume_text.strip(),
+                project_analysis=session["prompt_text"],
+                question_count=str(num),
+                difficulty=difficulty)
+
+            messages = [{"role": "user", "content": prompt}]
+
+            # 一次性调用 LLM 生成所有题目
+            resp = await asyncio.to_thread(llm.invoke, messages)
+            content = resp if isinstance(resp, str) else (
+                resp.content if hasattr(resp, 'content') else str(resp)
+            )
+
+            questions = _parse_json_response(content)
+            if not questions:
+                yield _sse_event("error", {"message": "未能生成有效的面试题，请重试"})
+                return
+
+            total = len(questions)
+            for i, q in enumerate(questions):
+                q["index"] = i + 1
+                q["total"] = total
+                q["difficulty"] = difficulty
+                q["category"] = session.get("project_name", "")
+
+                yield _sse_event("thinking", {
+                    "message": f"正在生成第 {i+1}/{total} 道面试题...",
+                    "current": i + 1,
+                    "total": total
+                })
+                await asyncio.sleep(0)
+
+                card_html = _format_project_question_card(q)
+                yield f"event: question\ndata: {json.dumps({'html': card_html, 'index': i+1, 'total': total, 'question': q}, ensure_ascii=False)}\n\n"
+
+            yield f"event: done\ndata: {json.dumps({'total': total})}\n\n"
+        except Exception as e:
+            yield f"event: error\ndata: {json.dumps({'message': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive",
+                 "X-Accel-Buffering": "no"}
+    )
 
 
 # ────────────────── Records / Notes ──────────────────
