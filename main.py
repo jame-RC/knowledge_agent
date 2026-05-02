@@ -636,17 +636,47 @@ async def interview_generate_stream(
 
     async def generate():
         try:
-            yield _sse_event("thinking", {"message": "正在生成面试题，请稍候..."})
-            questions, source_titles = interviewer.start_interview_structured(
-                category, sub_category, num, difficulty)
-            total = len(questions)
-            for i, q in enumerate(questions):
+            yield _sse_event("thinking", {"message": "正在准备知识内容..."})
+
+            # 预先检索知识（避免每道题重复检索）
+            knowledge_texts, source_titles = interviewer._get_knowledge_with_sources(
+                category, sub_category)
+            if not knowledge_texts:
+                yield f"event: error\ndata: {json.dumps({'message': f'分类「{category}」下没有知识内容，请先导入知识。'}, ensure_ascii=False)}\n\n"
+                return
+
+            interviewer.history = []
+            previous_questions = []
+
+            for i in range(num):
+                yield _sse_event("thinking", {
+                    "message": f"正在生成第 {i+1}/{num} 道题...",
+                    "current": i + 1,
+                    "total": num
+                })
+                # 让出事件循环，确保 thinking 事件先刷到客户端
+                await asyncio.sleep(0)
+
+                q = await asyncio.to_thread(
+                    interviewer.generate_single_question,
+                    category, sub_category, difficulty,
+                    knowledge_texts=knowledge_texts,
+                    source_titles=source_titles,
+                    previous_questions=previous_questions)
+
+                if not q:
+                    yield f"event: error\ndata: {json.dumps({'message': f'第 {i+1} 道题生成失败，请重试'}, ensure_ascii=False)}\n\n"
+                    continue
+
                 q["index"] = i + 1
-                q["total"] = total
+                q["total"] = num
                 q["source_titles"] = source_titles
+                previous_questions.append(q)
+
                 html = interviewer.format_question_card(q)
-                yield f"event: question\ndata: {json.dumps({'html': html, 'index': i+1, 'total': total, 'question': q}, ensure_ascii=False)}\n\n"
-            yield f"event: done\ndata: {json.dumps({'total': total})}\n\n"
+                yield f"event: question\ndata: {json.dumps({'html': html, 'index': i+1, 'total': num, 'question': q}, ensure_ascii=False)}\n\n"
+
+            yield f"event: done\ndata: {json.dumps({'total': num})}\n\n"
         except Exception as e:
             yield f"event: error\ndata: {json.dumps({'message': str(e)}, ensure_ascii=False)}\n\n"
 

@@ -463,6 +463,74 @@ class Interviewer:
             self.history.append(question)
         return question, source_titles
 
+    def generate_single_question(self, category: str, sub_category: str = "",
+                                   difficulty: str = "中等",
+                                   knowledge_texts: list = None,
+                                   source_titles: list = None,
+                                   previous_questions: list = None) -> dict:
+        """逐题生成 — 每次只让 LLM 生成一道面试题
+
+        用于 SSE 流式场景：循环调用此方法，每生成一道立刻推送。
+
+        Args:
+            category: 主分类
+            sub_category: 子分类
+            difficulty: 难度
+            knowledge_texts: 预检索的知识文本（避免重复检索）
+            source_titles: 知识来源标题
+            previous_questions: 已生成的题目列表（用于避免重复）
+
+        Returns:
+            单道题目的 dict，失败返回 {}
+        """
+        if knowledge_texts is None:
+            knowledge_texts, source_titles = self._get_knowledge_with_sources(
+                category, sub_category)
+
+        if not knowledge_texts:
+            return {}
+
+        context = self._build_knowledge_context(knowledge_texts)
+        difficulty_config = self.DIFFICULTY_LEVELS.get(
+            difficulty, self.DIFFICULTY_LEVELS["中等"])
+
+        # 已生成题目列表（避免 LLM 重复出题）
+        prev_str = "（暂无，这是第 1 道题）"
+        if previous_questions:
+            prev_lines = []
+            for i, pq in enumerate(previous_questions, 1):
+                q_text = pq.get("question", "")[:120]
+                q_type = pq.get("type", "")
+                prev_lines.append(f"{i}. [{q_type}] {q_text}")
+            prev_str = "\n".join(prev_lines)
+
+        prompt = self.prompt_mgr.render(
+            "interview_generate_single",
+            difficulty=difficulty,
+            category=f"{category} > {sub_category}" if sub_category else category,
+            depth=difficulty_config["depth"],
+            question_types=", ".join(difficulty_config["question_types"]),
+            expected_detail=difficulty_config["expected_detail"],
+            context=context,
+        )
+
+        # 注入已生成题目（模板用 {{previous_questions}} 占位）
+        prompt = prompt.replace("{previous_questions}", prev_str)
+
+        try:
+            resp = self._invoke_llm(prompt)
+        except Exception:
+            return {}
+
+        q_list = self._parse_questions(resp)
+        question = (
+            q_list[0] if isinstance(q_list, list) and q_list else
+            (q_list if isinstance(q_list, dict) else {})
+        )
+        if question:
+            self.history.append(question)
+        return question
+
     def format_question_card(self, q: dict) -> str:
         """生成单道面试题卡片 HTML"""
         idx = q.get("index", 1)
@@ -532,11 +600,9 @@ class Interviewer:
                 parts.append(f'<span style="background:var(--bg);padding:4px 10px;border-radius:8px">{d}: {int(w*100)}%</span>')
             parts.append('</div></details>')
 
-        # 加入记录按钮
-        safe_q = question_text.replace("'", "\\'").replace("\n", "\\n")[:200]
-        safe_ans = ref.get("excellent", ref.get("good", ref.get("pass", ""))).replace("'", "\\'").replace("\n", "\\n")[:500]
+        # 加入记录按钮（传索引，完整数据存在 window._cardData 中）
         parts.append(f'''<div style="margin-top:16px;text-align:right">
-            <button class="btn btn-sm" onclick="window._saveRecord('{safe_q}','{safe_ans}','{q.get("category","")}','{q.get("sub_category","")}','{q_type}','{difficulty}','{",".join(source_titles[:3])}')">📋 加入记录</button>
+            <button class="btn btn-sm" onclick="window._saveQuestionCard({idx})">📋 加入记录</button>
         </div>''')
 
         parts.append('</div>')

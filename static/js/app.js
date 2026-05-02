@@ -768,9 +768,14 @@ const Pages = {
                                 <input type="number" id="batchNum" value="5" min="1" max="10">
                             </div>
                         </div>
-                        <button class="btn btn-primary btn-lg" id="generateBatchBtn">
-                            🎯 生成面试题
-                        </button>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <button class="btn btn-primary btn-lg" id="generateBatchBtn">
+                                🎯 生成面试题
+                            </button>
+                            <button class="btn btn-secondary btn-sm" id="clearBatchBtn" style="display:none;">
+                                🗑️ 清空题目
+                            </button>
+                        </div>
                         <div id="batchResult"></div>
                     </div>
 
@@ -823,6 +828,16 @@ const Pages = {
             }
         };
 
+        // Save question card by index (data stored in _cardData to avoid truncation)
+        window._cardData = {};
+        window._saveQuestionCard = async (idx) => {
+            const q = window._cardData[idx];
+            if (!q) { Toast.show('题目数据丢失，请重新生成', 'error'); return; }
+            const ref = q.reference_answer || {};
+            const answer = ref.excellent || ref.good || ref.pass || '';
+            await window._saveRecord(q.question, answer, q.category, q.sub_category || '', q.type, q.difficulty, (q.source_titles || []).join(','));
+        };
+
         // Tab switching
         document.querySelectorAll('.tab').forEach(tab => {
             tab.addEventListener('click', () => {
@@ -851,24 +866,74 @@ const Pages = {
             subs.forEach(s => { intSub.innerHTML += `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`; });
         });
 
+        // ── 恢复之前生成的题目卡片 ──
+        const batchResult = document.getElementById('batchResult');
+        function restoreBatchCards() {
+            const div = document.getElementById('batchResult');
+            if (!div) return;
+            if (window._batchGenerating) {
+                // 还在生成中：显示进度 + 已生成的卡片
+                div.innerHTML = `<div class="stream-loader result-box info"><span class="spinner-sm"></span><span class="loading-text">${window._batchLoadingMsg || '正在生成面试题...'}</span></div>`;
+                if (window._batchCards && window._batchCards.length > 0) {
+                    div.innerHTML += window._batchCards.join('');
+                }
+                document.getElementById('clearBatchBtn').style.display = '';
+            } else if (window._batchCards && window._batchCards.length > 0) {
+                div.innerHTML = window._batchCards.join('');
+                document.getElementById('clearBatchBtn').style.display = '';
+                window._cardData = Object.assign({}, window._batchCardData || {});
+            }
+        }
+        restoreBatchCards();
+
+        // ── 清空按钮 ──
+        document.getElementById('clearBatchBtn').addEventListener('click', () => {
+            window._batchCards = [];
+            window._batchCardData = {};
+            window._cardData = {};
+            window._batchGenerating = false;
+            batchResult.innerHTML = '';
+            document.getElementById('clearBatchBtn').style.display = 'none';
+        });
+
         // ── 批量出题 SSE ──
         document.getElementById('generateBatchBtn').addEventListener('click', () => {
             const category = batchMain.value;
             const subCategory = batchSub.value;
             const difficulty = document.getElementById('batchDifficulty').value;
-            const num = document.getElementById('batchNum').value;
-            const resultDiv = document.getElementById('batchResult');
+            const num = parseInt(document.getElementById('batchNum').value);
 
-            if (!category) { resultDiv.innerHTML = '<div class="result-box error">请选择主类</div>'; return; }
+            if (!category) { batchResult.innerHTML = '<div class="result-box error">请选择主类</div>'; return; }
+
+            // 已有题目数量，新题目顺延索引
+            const existingCount = window._batchCards ? window._batchCards.length : 0;
+            const startIndex = existingCount + 1;
+
+            window._batchGenerating = true;
+            window._batchLoadingMsg = '正在生成面试题...';
+            if (!window._batchCards) window._batchCards = [];
+            if (!window._batchCardData) window._batchCardData = {};
 
             let elapsed = 0;
+            let loadingMsg = '正在生成面试题...';
+
+            // 获取当前页面的 resultDiv 来创建 loader
+            function getResultDiv() { return document.getElementById('batchResult'); }
+
+            // 在已有内容上方插入 loader
+            const div = getResultDiv();
+            const loaderHTML = '<div class="stream-loader result-box info"><span class="spinner-sm"></span><span class="loading-text">正在生成面试题... (0s)</span></div>';
+            if (div) {
+                div.insertAdjacentHTML('afterbegin', loaderHTML);
+            }
+
             const timerId = setInterval(() => {
                 elapsed++;
-                const el = resultDiv.querySelector('.loading-text');
-                if (el) el.textContent = `正在生成面试题... (${elapsed}s)`;
+                const div = getResultDiv();
+                if (!div || !div.isConnected) return;
+                const el = div.querySelector('.loading-text');
+                if (el) el.textContent = `${loadingMsg} (${elapsed}s)`;
             }, 1000);
-
-            resultDiv.innerHTML = '<div class="result-box info"><span class="spinner-sm"></span><span class="loading-text">正在生成面试题... (0s)</span></div>';
 
             const formData = new URLSearchParams();
             formData.append('category', category);
@@ -886,7 +951,19 @@ const Pages = {
 
                     function processChunk() {
                         reader.read().then(({ done, value }) => {
-                            if (done) { clearInterval(timerId); return; }
+                            if (done) {
+                                clearInterval(timerId);
+                                window._batchGenerating = false;
+                                // 移除 loader
+                                const div = getResultDiv();
+                                if (div && div.isConnected) {
+                                    const loader = div.querySelector('.stream-loader');
+                                    if (loader) loader.remove();
+                                }
+                                const clearBtn = document.getElementById('clearBatchBtn');
+                                if (clearBtn) clearBtn.style.display = '';
+                                return;
+                            }
                             buffer += decoder.decode(value, { stream: true });
                             const lines = buffer.split('\n');
                             buffer = lines.pop() || '';
@@ -897,9 +974,47 @@ const Pages = {
                                     try {
                                         const data = JSON.parse(line.substring(6));
                                         if (data.html) {
-                                            if (cardCount === 0) resultDiv.innerHTML = '';
-                                            resultDiv.innerHTML += data.html;
+                                            const cardIdx = startIndex + cardCount;
+                                            let cardHtml = data.html;
+                                            cardHtml = cardHtml.replace(/第\d+题/, `第${cardIdx}题`);
+                                            cardHtml = cardHtml.replace(/window\._saveQuestionCard\(\d+\)/, `window._saveQuestionCard(${cardIdx})`);
+
+                                            if (data.question) {
+                                                window._cardData[cardIdx] = data.question;
+                                                window._batchCardData[cardIdx] = data.question;
+                                            }
+
+                                            // 插入到 loader 下方（最新题目在最上面）
+                                            const div = getResultDiv();
+                                            if (div && div.isConnected) {
+                                                const loader = div.querySelector('.stream-loader');
+                                                if (loader) {
+                                                    loader.insertAdjacentHTML('afterend', cardHtml);
+                                                } else {
+                                                    div.insertAdjacentHTML('afterbegin', cardHtml);
+                                                }
+                                            }
+
+                                            // 持久化（新题目在最前面）
+                                            window._batchCards.unshift(cardHtml);
+
                                             cardCount++;
+                                        } else if (data.message) {
+                                            loadingMsg = data.message;
+                                            window._batchLoadingMsg = data.message;
+                                            elapsed = 0;
+                                            const div = getResultDiv();
+                                            if (div && div.isConnected) {
+                                                let loader = div.querySelector('.stream-loader');
+                                                if (!loader) {
+                                                    loader = document.createElement('div');
+                                                    loader.className = 'stream-loader result-box info';
+                                                    loader.innerHTML = '<span class="spinner-sm"></span><span class="loading-text"></span>';
+                                                    div.insertAdjacentElement('afterbegin', loader);
+                                                }
+                                                const el = loader.querySelector('.loading-text');
+                                                if (el) el.textContent = `${loadingMsg} (0s)`;
+                                            }
                                         }
                                     } catch(e) {}
                                 }
@@ -909,7 +1024,7 @@ const Pages = {
                     }
                     processChunk();
                 })
-                .catch(err => { clearInterval(timerId); resultDiv.innerHTML = `<div class="result-box error">生成失败: ${escapeHtml(err.message)}</div>`; });
+                .catch(err => { clearInterval(timerId); window._batchGenerating = false; const div = getResultDiv(); if (div && div.isConnected) div.innerHTML = `<div class="result-box error">生成失败: ${escapeHtml(err.message)}</div>`; });
         });
 
         // ── 交互模式 SSE ──
@@ -954,7 +1069,10 @@ const Pages = {
                                 if (line.startsWith('data: ')) {
                                     try {
                                         const data = JSON.parse(line.substring(6));
-                                        if (data.html) qArea.innerHTML = data.html;
+                                        if (data.html) {
+                                            if (data.question) window._cardData[1] = data.question;
+                                            qArea.innerHTML = data.html;
+                                        }
                                     } catch(e) {}
                                 }
                             }
@@ -1284,7 +1402,7 @@ const Pages = {
             const body = document.getElementById('recordDetailBody');
             const header = document.getElementById('recordDetailHeader');
 
-            header.textContent = item.question ? item.question.slice(0, 60) : '记录详情';
+            header.textContent = '记录详情';
 
             let html = '';
             // Question
