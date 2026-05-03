@@ -53,33 +53,37 @@ knowledge_agent/
 │   ├── records/
 │   │   └── qa_records.json
 │   ├── sessions/                   # 对话记忆
-│   ├── interviews/                 # 面试记忆
 │   ├── logs/
-│   └── metrics/
+│   ├── temp/                       # 临时文件（项目拷打上传解包等）
+│   └── metrics/                    # 系统指标日志
 └── knowledge_agent/                # 核心模块包
     ├── __init__.py                 # __version__ = "2.3.0"
     ├── config.py                   # 层级分类（CATEGORY_HIERARCHY: 12 主类 × 3-6 子类）
     ├── knowledge_base.py           # CRUD + 层级分类/摘要 + ChromaDB + update_knowledge
     ├── hybrid_search.py            # BM25 + RRF + Cross-encoder
     ├── web_loader.py               # SPA crawler + GitHub raw fallback
-    ├── interviewer.py              # 结构化面试 + format_question_card
+    ├── project_analyzer.py         # 项目分析（目录扫描/GitHub clone/技术栈推断）
+    ├── interviewer.py              # 结构化面试 + 多轮追踪 + format_question_card
     ├── qa_records.py               # 记录 CRUD
     ├── memory.py                   # ConversationMemory + InterviewMemory
     ├── tool_calling.py             # ToolCallingAgent + KnowledgeToolAgent
     ├── cache.py                    # CacheManager + CachedKnowledgeBase + QueryCache
     ├── observability.py            # AgentLogger + MetricsCollector + HealthChecker
     ├── agent_orchestrator.py       # Agent 编排（intent → knowledge/interview/chat）
-    └── prompts/                    # Prompt 模板（9 个 YAML）
+    └── prompts/                    # Prompt 模板（12 个 YAML）
         ├── __init__.py             # PromptManager + PromptTemplate
         ├── classify.yaml           # 层级分类（v2.1: 主类|子类|理由）
         ├── summarize.yaml          # 技术摘要（v2.0）
         ├── interview_generate.yaml # 批量面试题（v2.0: 真实面试风格）
-        ├── interview_single.yaml   # 单题面试（v2.0）
+        ├── interview_generate_single.yaml # 单题流式生成（v2.3: 题型轮换策略）
+        ├── interview_single.yaml   # 交互式面试单题（v2.2: 多轮追踪）
         ├── interview_followup.yaml # 追问生成（v2.0）
         ├── interview_evaluate.yaml # 多维度评估（v2.0）
         ├── orchestrate.yaml        # 意图识别（v2.0）
         ├── tool_decide.yaml        # 工具调用决策（v2.0）
-        └── tool_response.yaml      # 工具结果回复（v2.0）
+        ├── tool_response.yaml      # 工具结果回复（v2.0）
+        ├── project_resume.yaml     # 项目简历生成（v2.3）
+        └── project_interview.yaml  # 项目面试提问（v2.3: 信息不对称设计）
 ```
 
 ## 核心模块说明
@@ -104,11 +108,18 @@ knowledge_agent/
 - `_crawl_github_docsify(url)`：GitHub Pages 限流时的 fallback → 解析 raw `_sidebar.md` → 批量下载 .md 章节
 - 自动检测 SPA 站点，`load→domcontentloaded→commit` 逐级回退加载策略
 
+### ProjectAnalyzer (`project_analyzer.py`)
+- `analyze_directory(path)`：扫描目录结构（跳过 .git/node_modules 等），读取配置文件推断技术栈
+- `analyze_github(url)`：浅 clone GitHub 仓库 → 分析，git 不可用时回退到 GitHub API
+- `format_for_prompt(analysis)`：将分析结果格式化为 LLM prompt 文本
+- `reconstruct_from_upload(files, paths)`：将前端上传的文件按路径重建为本地目录
+
 ### Interviewer (`interviewer.py`)
 - 三级难度体系（简单/中等/困难）
 - `start_interview_structured(category, sub_category, num, difficulty)` → `(questions_list, source_titles)`
 - `interactive_interview_structured(category, sub_category, difficulty)` → `(question_dict, source_titles)`
-- `format_question_card(q)` → 单题卡片 HTML（题干+考察点+追问+折叠答案+来源+加入记录按钮）
+- `generate_single_question(...)` → 逐题生成（SSE 流式场景，支持题型偏好、多轮追踪）
+- `format_question_card(q)` → 单题卡片 HTML（题干+考察点+追问+折叠答案+参考知识来源+加入记录按钮）
 - 追问机制 + 多维度评估（准确性/完整性/深度/表达）
 - SSE 端点在 LLM 调用前发送 `thinking` 事件，前端显示等待计时器
 
@@ -142,8 +153,9 @@ knowledge_agent/
 - AgentLogger、MetricsCollector、HealthChecker、ObservableAgent 装饰器
 
 ### PromptManager (`prompts/__init__.py`)
-- 9 个 YAML 模板文件（classify v2.1、summarize v2.0、interview_generate/single/followup/evaluate v2.0、orchestrate v2.0、tool_decide/response v2.0）
+- 12 个 YAML 模板文件（classify/summarize v2.0、interview_generate/single/followup/evaluate v2.0、interview_generate_single v2.3、orchestrate/tool_decide/response v2.0、project_resume/project_interview v2.3）
 - 面试类 prompt 模拟一线互联网面试官风格，强调真实面试场景和工程实践
+- 项目拷打 prompt 采用信息不对称设计：面试官仅见简历描述，参考答案基于完整项目分析
 - `PromptTemplate` dataclass + `PromptManager.render(template_name, **kwargs)` + 内存缓存
 
 ## API 端点总览
@@ -159,15 +171,18 @@ knowledge_agent/
 | GET | `/api/knowledge/{id}` | 获取知识详情 |
 | PUT | `/api/knowledge/{id}` | 更新知识（标题） |
 | DELETE | `/api/knowledge/{id}` | 删除知识（含向量索引清理） |
-| POST | `/api/knowledge/import-file` | 导入文件 |
+| POST | `/api/knowledge/import-file` | **SSE 流式导入文件**（进度条：解析→分类→摘要→索引） |
 | POST | `/api/knowledge/import-text` | 导入文本 |
-| POST | `/api/knowledge/import-url` | 导入 URL（支持 `depth=full` 深度抓取） |
+| POST | `/api/knowledge/import-url` | **SSE 流式导入 URL**（进度条 + 支持 `depth=full` 深度抓取） |
 | POST | `/api/interview/generate` | 批量生成面试题（一次性返回） |
 | POST | `/api/interview/generate/stream` | **SSE 流式批量出题**（逐题推送卡片） |
 | POST | `/api/interview/interactive` | 交互式出题（一次性返回） |
 | POST | `/api/interview/interactive/stream` | **SSE 流式交互出题** |
 | POST | `/api/interview/evaluate` | 评估回答（一次性返回） |
 | POST | `/api/interview/evaluate/stream` | **SSE 流式评估** |
+| POST | `/api/interview/start` | 开始结构化面试会话 |
+| POST | `/api/interview/{session_id}/answer` | 提交面试回答 |
+| GET | `/api/interview/{session_id}/summary` | 获取面试会话摘要 |
 | POST | `/api/records` | 保存单条记录（面试题/对话加入记录） |
 | GET | `/api/records` | 列出记录（支持 `type_filter`、`search` 参数） |
 | DELETE | `/api/records` | 清空所有记录 |
@@ -184,6 +199,10 @@ knowledge_agent/
 | PUT | `/api/sessions/{id}` | 重命名会话 |
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/metrics` | 系统指标 |
+| POST | `/api/project/analyze-folder` | 上传项目文件夹 → 分析结构 |
+| POST | `/api/project/analyze-github` | 输入 GitHub URL → clone 并分析 |
+| POST | `/api/project/generate-resume` | **SSE 流式生成项目简历描述**（支持 `requirements` 自定义要求） |
+| POST | `/api/project/generate-interview` | **SSE 流式生成项目面试提问**（逐题推送卡片） |
 
 ## 前端架构
 
@@ -192,9 +211,9 @@ SPA 单页应用，6 个功能页面：
 | 页面 | 路由 | 功能 |
 |------|------|------|
 | 仪表盘 | `dashboard` | 统计卡片 + 最近知识/记录 + 快捷操作 |
-| 导入知识 | `import` | 文件上传 / 文本粘贴 / URL 导入（含深度抓取复选框） |
-| 知识库 | `knowledge` | 主类→子类二级联动筛选 + 搜索 + 详情模态框 + 删除/重命名 |
-| 模拟面试 | `interview` | 批量出题（SSE 流式卡片）/ 交互模式，答案折叠，参考来源，加入记录 |
+| 导入知识 | `import` | 文件上传 / 文本粘贴 / URL 导入（SSE 实时进度条 + 深度抓取） |
+| 知识库 | `knowledge` | 主类→子类二级联动筛选 + 搜索 + 摘要预览 + 详情模态框 + 删除/重命名 |
+| 模拟面试 | `interview` | 批量出题（SSE 流式卡片 + 题型偏好）/ 交互模式（多轮自动出题）/ 项目拷打（上传/GitHub → AI生成简历+面试题） |
 | 智能问答 | `chat` | 会话侧边栏（新建/切换/删除）+ 多轮对话记忆 + SSE 流式问答 + 来源标注 + 加入记录 |
 | 记录管理 | `records` | 记录列表 + 点击查看详情模态框 + 导出/清空 |
 
@@ -204,8 +223,8 @@ SPA 单页应用，6 个功能页面：
 - **向量索引**: `data/knowledge/_vectors/`（ChromaDB PersistentClient）
 - **问答记录**: `data/records/qa_records.json`（单文件 JSON 数组）
 - **对话记忆**: `data/sessions/<session_id>.json`
-- **面试记忆**: `data/interviews/<session_id>.json`
 - **日志**: `data/logs/main_YYYYMMDD.log`
+- **临时文件**: `data/temp/`（项目拷打上传解包、GitHub clone 副本）
 - **指标**: `data/metrics/metrics_YYYYMMDD.jsonl`
 
 ## 优化路线图
@@ -263,6 +282,9 @@ SPA 单页应用，6 个功能页面：
 
 | 时间 | 更新内容 |
 |------|----------|
+| 2026-05-03 00:40 | **知识导入 SSE 进度条 + 面试多轮追踪 + 交互自动出题 + 题型偏好**：文件/URL 导入改为 SSE 流式实时进度条；交互面试支持连续多轮（提交→评估→3 秒倒计时自动出下一题）；批量出题新增题型偏好复选框；知识来源移出折叠区始终可见；分类/摘要文本采样 3000→8000；网页导入截断 50000→100000；修复 interview_single.yaml 答案格式（`{excellent/good/pass}` 替代旧的 `{key_points/detailed}`）。 |
+| 2026-05-02 15:00 | **面试题流式逐题生成**：新增 `interview_generate_single.yaml` 模板 + `generate_single_question()` 方法；SSE 逐题推送卡片（prepend + 跨页面保留）；`window._batchCards` 全局状态。 |
+| 2026-05-02 14:00 | **项目拷打功能**：新增 `project_analyzer.py`（目录扫描/GitHub clone/技术栈推断）；新增 `project_resume.yaml` + `project_interview.yaml`（信息不对称设计）；5 个 API 端点；前端拖拽上传 + GitHub URL 输入 + SSE 流式简历/面试生成 + `window._projectCards` 跨页面保留。 |
 | 2026-04-28 14:40 | **单元测试**：新增 pytest 测试用例（`tests/`），覆盖 10 个核心模块，285 个用例，覆盖率 70%。 |
 | 2026-04-28 14:42 | **Prompt 模板管理**：将 12 个散落在代码中的 prompt 抽取到 `prompts/*.yaml`，新增 `PromptManager` 类（`render(template_name, **kwargs)` + 内存缓存 + `default_manager` 单例）。 |
 | 2026-04-28 15:10 | **SPA 深度抓取**：`WebLoader` 新增 `crawl_spa(url)` 方法，`load_url` 增加 `depth` 参数。 |

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""知识库 Agent - FastAPI Server (v2.1)
+"""知识库 Agent - FastAPI Server (v2.3)
 
-v2.1 新特性：
-- SSE 流式输出：Chat/QA 支持逐 token 实时返回
-- 混合检索：BM25 + 向量 RRF 融合 + Cross-encoder 精排
-- Docker 部署：Dockerfile + docker-compose 一键启动
+v2.3 新特性：
+- 项目拷打：上传项目/导入GitHub → AI 分析 → 生成简历描述 + 面试提问
+- 面试流式逐题生成：一题一调用，SSE 逐题推送卡片
+- 知识导入 SSE 进度条：文件/URL 导入实时显示进度
 
-v2.0 已有：Agent 编排、对话记忆、工具调用、缓存、可观测性
+v2.2 已有：SSE 流式输出、混合检索（BM25+RRF+Cross-encoder）、SPA 深度抓取
+v2.1 已有：Agent 编排、对话记忆、工具调用、缓存、可观测性
 """
 
 import io, os, sys, json, hashlib, asyncio
@@ -82,7 +83,7 @@ async def lifespan(app: FastAPI):
     global logger, metrics, orchestrator, health_checker, hybrid_search
 
     print("=" * 50)
-    print("🚀 知识库 Agent v2.1 启动中...")
+    print("🚀 知识库 Agent v2.3 启动中...")
     print("=" * 50)
 
     # 1. 初始化 LLM
@@ -174,7 +175,7 @@ async def lifespan(app: FastAPI):
     logger.info("系统关闭")
 
 
-app = FastAPI(lifespan=lifespan, title="知识库 Agent v2.1")
+app = FastAPI(lifespan=lifespan, title="知识库 Agent v2.3")
 
 # 挂载静态文件
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
